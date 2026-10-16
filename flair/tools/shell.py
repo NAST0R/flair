@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 
 from . import fs
+from .jobs import run_bounded
 
 _OS = platform.system()  # 'Windows' | 'Darwin' | 'Linux'
 _PS_EXE = "powershell" if _OS == "Windows" else "pwsh"
@@ -43,16 +44,17 @@ def run_powershell_script(script: str, timeout: int, cwd: str | None = None) -> 
     Questa è la garanzia di pulizia: nessun residuo sul filesystem.
 
     Solleva ``subprocess.TimeoutExpired`` / ``FileNotFoundError`` come
-    ``subprocess.run``; la gestione resta al chiamante.
+    ``subprocess.run``; la gestione resta al chiamante. Gira senza stdin e con la
+    terminazione dell'intero albero allo scadere (v. jobs.run_bounded).
     """
     with tempfile.TemporaryDirectory(prefix="flair_ps_") as tmpdir:
         path = os.path.join(tmpdir, "script.ps1")
         with open(path, "w", encoding="utf-8-sig") as fh:  # BOM: PowerShell legge l'UTF-8
             fh.write(script)
-        return subprocess.run(
-            [_PS_EXE, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path],
-            capture_output=True, text=True, errors="replace", timeout=timeout, cwd=cwd,
-        )
+        # run_bounded: stdin chiuso e, allo scadere, terminazione dell'ALBERO — prima
+        # moriva powershell.exe ma i comandi lanciati dallo script sopravvivevano.
+        return run_bounded([_PS_EXE, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", path],
+                           shell=False, timeout=timeout, cwd=cwd)
 
 
 def powershell_script_for(command: str, is_windows: bool) -> str | None:
@@ -75,8 +77,10 @@ def run_shell(command: str, timeout: int, cwd: str | None = None) -> subprocess.
     script = powershell_script_for(command, _OS == "Windows")
     if script is not None:
         return run_powershell_script(script, timeout, cwd)
-    return subprocess.run(command, shell=True, capture_output=True, text=True,
-                          errors="replace", timeout=timeout, cwd=cwd)
+    # run_bounded e non subprocess.run: stdin non ereditato dal REPL (un comando che
+    # chiede conferma fallisce subito invece di restare appeso col prompt
+    # invisibile) e nessun orfano allo scadere del timeout (v. jobs.run_bounded).
+    return run_bounded(command, shell=True, timeout=timeout, cwd=cwd)
 
 
 def format_command_output(proc: subprocess.CompletedProcess, command: str | None,

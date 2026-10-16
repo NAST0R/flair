@@ -307,7 +307,8 @@ def write_file(ctx: ToolContext, path: str, content: str, append: bool = False) 
 @tool(
     "run_command",
     ("Run a command in the system shell, in the project root (tests, builds, git, "
-     "linters...). Uses cmd on Windows and sh on Unix. Returns stdout+stderr and the exit code."),
+     "linters...). Uses cmd on Windows and sh on Unix. Returns stdout+stderr and the exit code."
+     " Runs without input: a command that asks for confirmation or a password fails at once — use non-interactive flags (-y, --yes, sudo -n)."),
     {
         "type": "object",
         "properties": {

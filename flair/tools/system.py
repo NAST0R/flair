@@ -281,7 +281,8 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
 
 @tool(
     "run_command",
-    "Run a command in the system shell (cmd on Windows, sh on Unix). For advanced system operations. Returns stdout+stderr and the exit code.",
+    ("Run a command in the system shell (cmd on Windows, sh on Unix). For advanced system "
+     "operations. Returns stdout+stderr and the exit code. Runs without input: a command that asks for confirmation or a password fails at once — use non-interactive flags (-y, --yes, sudo -n)."),
     {
         "type": "object",
         "properties": {

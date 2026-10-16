@@ -1276,7 +1276,10 @@ def test_powershell_temp_cleanup():
     import subprocess as _sp
 
     from flair.tools import shell
-    real_run = shell.subprocess.run
+    # L'aggancio è sull'esecutore che shell.py usa davvero (run_bounded): sostituirlo
+    # simula PowerShell senza lanciarlo, e le asserzioni sulla pulizia del .ps1
+    # restano esattamente quelle di prima.
+    real_run = shell.run_bounded
     cap: dict = {}
 
     # 1) Successo: il file esiste DURANTE l'esecuzione e sparisce DOPO.
@@ -1286,11 +1289,11 @@ def test_powershell_temp_cleanup():
         cap["existed_during"] = os.path.exists(path)
         cap["content"] = open(path, encoding="utf-8-sig").read()
         return _sp.CompletedProcess(args, 0, stdout="ciao", stderr="")
-    shell.subprocess.run = fake_ok
+    shell.run_bounded = fake_ok
     try:
         proc = shell.run_powershell_script("Write-Output 'x'", timeout=5)
     finally:
-        shell.subprocess.run = real_run
+        shell.run_bounded = real_run
     check("ps cleanup: file presente durante l'esecuzione", cap["existed_during"] is True)
     check("ps cleanup: script scritto nel .ps1", "Write-Output" in cap["content"])
     check("ps cleanup: file CANCELLATO dopo (successo)", not os.path.exists(cap["path"]))
@@ -1301,14 +1304,14 @@ def test_powershell_temp_cleanup():
         cap["path_to"] = args[-1]
         cap["existed_to"] = os.path.exists(args[-1])
         raise _sp.TimeoutExpired(args, kw.get("timeout", 0))
-    shell.subprocess.run = fake_timeout
+    shell.run_bounded = fake_timeout
     raised = False
     try:
         shell.run_powershell_script("Start-Sleep 999", timeout=1)
     except _sp.TimeoutExpired:
         raised = True
     finally:
-        shell.subprocess.run = real_run
+        shell.run_bounded = real_run
     check("ps cleanup: TimeoutExpired propagato", raised and cap["existed_to"] is True)
     check("ps cleanup: file CANCELLATO anche dopo timeout", not os.path.exists(cap["path_to"]))
 
@@ -1319,11 +1322,11 @@ def test_powershell_temp_cleanup():
 
     def fake_missing(args, **kw):
         raise FileNotFoundError(2, "No such file or directory", args[0])
-    shell.subprocess.run = fake_missing
+    shell.run_bounded = fake_missing
     try:
         out = st.run_powershell(ToolContext(cfg=cfg_for(Path("."))), script="Write-Output hi", timeout=5)
     finally:
-        shell.subprocess.run = real_run
+        shell.run_bounded = real_run
     check("ps cleanup: errore pulito se PowerShell assente", out.startswith("❌"), out)
 
 
@@ -5792,6 +5795,181 @@ def test_readme_in_sync():
           exact is None, exact.group(0) if exact else "")
 
 
+_PRIVATE_TEST_CA = """-----BEGIN CERTIFICATE-----
+MIIDIzCCAgugAwIBAgIUHzmDX+qmu6LAGkhVcOOevs5EDAgwDQYJKoZIhvcNAQEL
+BQAwIDEeMBwGA1UEAwwVZmxhaXIgdGVzdCBwcml2YXRlIENBMCAXDTI2MTAxNjEz
+MzkzMloYDzIxMjYwOTIyMTMzOTMyWjAgMR4wHAYDVQQDDBVmbGFpciB0ZXN0IHBy
+aXZhdGUgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCcR0yxfbom
+YEfwDIVolzZRsDlH5oinLYoi/5R+o2KuHy88d3VSbN/n89kF8gJqqZjdxvQcktAG
+GrJn9Aab6SYsymZn63DAuu1cBNcE2mWjbf8DLYHUia9PLdsVteuknvW4x1xs03ST
+SjxbR/Lz4dov9JZzIqjKUdbYi5erNr9kHYEI6IJdN4nyl0j44kG+ix+j4mdaZ+4D
+yIyFCjOJM4n+QKZ/lmbyR603EZBShXDOQBJPMDh3J+Nu34imnB3Ek7VTg4aJLlq2
+PsVoW8p/VQVatVdZkk3wINosgCR8ovo+sT1YW5atxGmHRz52O+GF12Upx7b5B5lt
+dccBBC9vZgDVAgMBAAGjUzBRMB0GA1UdDgQWBBTbUS+UA5+H8gnoe0iNABvhI5Gc
+UzAfBgNVHSMEGDAWgBTbUS+UA5+H8gnoe0iNABvhI5GcUzAPBgNVHRMBAf8EBTAD
+AQH/MA0GCSqGSIb3DQEBCwUAA4IBAQCNUVB060wfidAItwGtU0nVpV1eTAXIiQEg
+i9DB8p7DZEWMZmj1Hiai6wP8nbRUWHn1RwY4e0juGE3aVMgTeEj9SHnxPbVXyIj6
+qwU9H2ukf6FGEe08wTTRxPumxPMnXBqURvEOS0vZEouFH7CtbVh/gyn4ugB9GCHu
+/3xEEPdg61ghJYwzWN4iaGR6dxNgXjs4crYKFGUH/Ti2J/89FljjrNaeSmKclkPH
+g3zx7oBE43tvQV+98IKccBPM3ohgQcpWYC8noklkjUcDHAdC58s7YWKSLygVYh4E
+mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
+-----END CERTIFICATE-----"""
+
+
+def test_process_runner_and_trust():
+    """Correzioni dall'audit, sui difetti MISURATI:
+
+    1. run_command ereditava lo stdin del REPL (un comando che chiedeva conferma
+       restava appeso col prompt invisibile) e allo scadere del timeout lasciava
+       ORFANO il comando lanciato dalla shell;
+    2. il controllo dopo l'edit aveva lo stesso difetto;
+    3. FLAIR_CA_BUNDLE sostituiva le autorità pubbliche (150 → 1) invece di
+       aggiungersi: passare a un endpoint pubblico falliva la verifica TLS."""
+    import os as _os
+    import ssl as _ssl
+    import subprocess as _sp
+    import sys as _sys
+    import tempfile as _tf
+    import time as _time
+
+    from flair.llm.base import _trust_context
+    from flair.tools import jobs as _jobs
+    from flair.tools import post_edit as _pe
+    from flair.tools import shell as _shell
+
+    py = f'"{_sys.executable}"'
+
+    # ── stdin chiuso: un comando che legge riceve EOF, non lo stdin di flair ──
+    # Il controllo gira in un processo («flair») il cui stdin CONTIENE davvero una
+    # riga digitata. Farlo qui dentro non discriminerebbe nulla: lo stdin della
+    # suite è spesso vuoto, e un figlio che lo eredita riceverebbe EOF COMUNQUE —
+    # il test passerebbe anche col codice vecchio (verificato).
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from flair.tools import shell; "
+        "p = shell.run_shell(sys.argv[2], timeout=20); print('LETTO=' + p.stdout.strip()); "
+        "q = shell.run_command_impl(sys.argv[3], timeout=20, cwd=None, max_chars=4000); "
+        "print('CONFERMA=' + ('EOF' if 'EOFError' in q else 'ACCETTATA'))")
+    reader = f"{py} -c \"import sys; print(repr(sys.stdin.readline()))\""
+    asker = f"{py} -c \"input('Proceed (Y/n)? '); print('installato')\""
+    repo = str(Path(__file__).resolve().parent.parent)
+    t0 = _time.monotonic()
+    flair_like = _sp.run([_sys.executable, "-c", probe, repo, reader, asker],
+                         input="RIGA DIGITATA\ny\n", capture_output=True, text=True, timeout=60)
+    lines = dict(ln.split("=", 1) for ln in flair_like.stdout.splitlines() if "=" in ln)
+    check("runner: il comando NON legge lo stdin di flair (riceve EOF)",
+          lines.get("LETTO") == "''", flair_like.stdout + flair_like.stderr[-200:])
+    check("runner: una richiesta di conferma fallisce subito invece di consumare l'input",
+          lines.get("CONFERMA") == "EOF" and _time.monotonic() - t0 < 30, str(lines))
+
+    # ── contratto invariato: stdout e stderr separati, exit code, timeout ─────
+    both = _shell.run_shell(f"{py} -c \"import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)\"",
+                            timeout=20)
+    check("runner: stdout e stderr restano separati, exit code conservato",
+          both.stdout.strip() == "out" and both.stderr.strip() == "err" and both.returncode == 3,
+          f"{both.stdout!r} {both.stderr!r} {both.returncode}")
+    timed = _shell.run_command_impl(f"{py} -c \"import time; time.sleep(30)\"", timeout=1,
+                                    cwd=None, max_chars=4000)
+    check("runner: il timeout produce lo stesso errore di prima", "timed out after 1s" in timed, timed)
+
+    def survivor(marker: str) -> list[str]:
+        if _os.name == "nt":
+            return []
+        ps = _sp.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
+        return [ln.split()[0] for ln in ps.splitlines() if marker in ln and "ps -eo" not in ln
+                and "test_smoke" not in ln]
+
+    # ── nessun orfano allo scadere: si termina l'ALBERO, non solo la shell ────
+    if _os.name != "nt":   # su Windows il PID del nipote non è osservabile così
+        for stale in ("47.613", "47.719", "47.827"):   # residui di un'esecuzione interrotta
+            for pid in survivor(f"sleep {stale}"):
+                _os.kill(int(pid), 9)
+        marker = "47.613"
+        try:
+            _shell.run_shell(f"sleep {marker}; echo fine", timeout=1)
+        except _sp.TimeoutExpired:
+            pass
+        _time.sleep(0.5)
+        left = survivor(f"sleep {marker}")
+        for pid in left:          # PRIMA di asserire: un rosso non deve lasciare orfani
+            _os.kill(int(pid), 9)
+        check("runner: run_command non lascia orfani al timeout", left == [], str(left))
+
+        # Il controllo dopo l'edit, stesso difetto e stessa cura.
+        real = _pe._TIMEOUT
+        _pe._TIMEOUT = 1
+        try:
+            marker2 = "47.719"
+
+            class C:
+                post_edit_cmd = f"sleep {marker2}; echo fine"
+                post_edit_glob = "*"
+                root = None
+            f = Path(_tf.mkdtemp()) / "x.py"
+            f.write_text("x", encoding="utf-8")
+            note = _pe.run_check(C(), f)
+        finally:
+            _pe._TIMEOUT = real
+        _time.sleep(0.5)
+        left2 = survivor(f"sleep {marker2}")
+        for pid in left2:
+            _os.kill(int(pid), 9)
+        check("runner: il controllo dopo l'edit dichiara il timeout", "timed out" in note, note)
+        check("runner: e non lascia orfani", left2 == [], str(left2))
+
+        # Ctrl-C durante l'attesa: il comando NON sopravvive a chi lo aspettava.
+        # (Col gruppo proprio il SIGINT del terminale non lo raggiunge più: è il
+        # runner a terminarlo, ed è ciò che conserva il comportamento di prima.)
+        # Un SIGINT VERO al processo, come quello del terminale: interrompe subito
+        # l'attesa. (Un'eccezione iniettata nel thread verrebbe consegnata solo al
+        # ritorno dell'attesa in C, cioè a timeout scaduto: il test passerebbe per
+        # la ragione sbagliata — misurato, 24 s invece di 1.)
+        import signal as _signal
+        import threading as _th
+        marker3 = "47.827"
+        t = _th.Timer(1.0, lambda: _os.kill(_os.getpid(), _signal.SIGINT))
+        t.start()
+        t_int = _time.monotonic()
+        interrupted = False
+        try:
+            _shell.run_shell(f"sleep {marker3}; echo fine", timeout=20)
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            t.cancel()
+        _time.sleep(0.5)
+        left3 = survivor(f"sleep {marker3}")
+        for pid in left3:
+            _os.kill(int(pid), 9)
+        check("runner: Ctrl-C durante l'attesa si propaga, SUBITO",
+              interrupted and _time.monotonic() - t_int < 8, f"{_time.monotonic() - t_int:.1f}s")
+        check("runner: e termina il comando (nessun orfano)", left3 == [], str(left3))
+
+    # Una sola fonte per i flag del gruppo di processi — ma il comando in PRIMO
+    # PIANO su Windows resta nel gruppo della console, così il Ctrl-C lo raggiunge
+    # come sempre (un gruppo proprio lo staccherebbe, e l'attesa su Windows non è
+    # garantita interrompibile). Verificabile da qui leggendo il codice: la CI
+    # Windows esegue il ramo, ma non può simulare un Ctrl-C di console.
+    import inspect as _inspect
+    check("runner: job e comandi sincroni condividono i flag di gruppo",
+          "_group_kwargs()" in _inspect.getsource(_jobs._popen)
+          and "_group_kwargs()" in _inspect.getsource(_jobs.run_bounded))
+    check("runner: su Windows il comando in primo piano resta nel gruppo della console",
+          "{} if _IS_WINDOWS else _group_kwargs()" in _inspect.getsource(_jobs.run_bounded))
+
+    # ── TLS: il bundle si AGGIUNGE alle autorità pubbliche ───────────────────
+    import certifi as _certifi
+    bundle = Path(_tf.mkdtemp()) / "private.pem"
+    bundle.write_text(_PRIVATE_TEST_CA + "\n", encoding="utf-8")
+    public = len(_ssl.create_default_context(cafile=_certifi.where()).get_ca_certs())
+    ctx = _trust_context(str(bundle))
+    names = [dict(x[0] for x in c["subject"]).get("commonName") for c in ctx.get_ca_certs()]
+    check("tls: la CA privata del bundle è fidata", "flair test private CA" in names)
+    check("tls: le autorità PUBBLICHE restano fidate (in aggiunta, non al posto)",
+          len(ctx.get_ca_certs()) == public + 1, f"{len(ctx.get_ca_certs())} vs {public}+1")
+    check("tls: la verifica resta obbligatoria",
+          ctx.verify_mode == _ssl.CERT_REQUIRED and ctx.check_hostname)
+
+
 def test_memory_forget():
     """Rimozione GRANULARE dalla memoria — dall'umano (/memory forget) e dall'agente
     (tool `forget`) — con lo stesso contratto di /remember sulla cache: il system
@@ -6843,6 +7021,7 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_process_runner_and_trust()
     test_memory_forget()
     test_quality_of_life()
     test_audit_fixes()

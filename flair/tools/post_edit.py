@@ -21,6 +21,8 @@ import shlex
 import subprocess
 from pathlib import Path
 
+from .jobs import run_bounded
+
 _TIMEOUT = 30
 _MAX_OUTPUT = 2000
 
@@ -42,9 +44,10 @@ def run_check(cfg, path: Path) -> str:
         return ""
     full = command.replace("{path}", _quote(path)) if "{path}" in command else f"{command} {_quote(path)}"
     try:
-        proc = subprocess.run(full, shell=True, capture_output=True, text=True,
-                              errors="replace", timeout=_TIMEOUT,
-                              cwd=str(getattr(cfg, "root", None) or path.parent))
+        # Stesse garanzie di run_command: niente stdin ereditato, e allo scadere si
+        # termina l'intero albero — prima il comando lanciato dalla shell restava vivo.
+        proc = run_bounded(full, shell=True, timeout=_TIMEOUT,
+                           cwd=str(getattr(cfg, "root", None) or path.parent))
     except subprocess.TimeoutExpired:
         return f"\n[post-edit check timed out after {_TIMEOUT}s: {command}]"
     except OSError as exc:

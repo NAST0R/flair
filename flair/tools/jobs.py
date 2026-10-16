@@ -73,12 +73,9 @@ def _popen(command: str, cwd: str | None, stdin_pipe: bool = False) -> subproces
         "stderr": subprocess.STDOUT,
         "bufsize": 0,                  # byte grezzi: la decodifica è nostra, con errors="replace"
     }
-    if _IS_WINDOWS:
-        # Gruppo separato: necessario per un eventuale CTRL_BREAK e per non ereditare
-        # i segnali della console di flair.
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        kwargs["start_new_session"] = True   # setsid: abilita os.killpg sull'intero albero
+    # Gruppo separato (setsid su POSIX, nuovo gruppo su Windows): abilita la
+    # terminazione dell'intero albero e non eredita i segnali della console.
+    kwargs.update(_group_kwargs())
     return subprocess.Popen(command, **kwargs)
 
 
@@ -140,6 +137,79 @@ def _terminate_tree(proc: subprocess.Popen, grace: float) -> None:
         proc.wait(timeout=2.0)         # raccoglie lo zombie del figlio diretto
     except subprocess.TimeoutExpired:
         log.warning("Process %s does not respond even to SIGKILL.", proc.pid)
+
+
+def _group_kwargs() -> dict:
+    """Gruppo di processi PROPRIO, per poter terminare l'intero albero: è ciò che
+    distingue «uccidere la shell» da «uccidere il comando che la shell ha lanciato».
+    Condiviso da _popen (job in background) e run_bounded (comandi in primo piano)."""
+    if _IS_WINDOWS:
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
+
+
+def run_bounded(args, *, shell: bool, timeout: float, cwd: str | None,
+                grace: float = 1.0) -> subprocess.CompletedProcess:
+    """Esegue e ATTENDE un processo con le garanzie dei job in background — per i
+    comandi sincroni (run_command, script PowerShell, controllo dopo l'edit), che
+    prima usavano `subprocess.run` e ne ereditavano due difetti, verificati:
+
+    1. **Stdin ereditato dal REPL.** Un comando che leggeva da stdin consumava ciò
+       che l'utente digitava; uno che chiedeva conferma restava in attesa con il
+       prompt invisibile (l'output è catturato), e flair sembrava bloccato fino al
+       timeout. Ora stdin è chiuso: il comando riceve subito EOF e fallisce con un
+       messaggio leggibile, che il modello sa gestire (es. riprovando con `-y`).
+    2. **Orfani allo scadere del timeout.** `subprocess.run` uccide il figlio
+       diretto, cioè la SHELL: il comando lanciato da lei sopravviveva, adottato da
+       init. Ora si termina l'intero gruppo (_terminate_tree, con escalation).
+
+    Su POSIX il gruppo proprio ha una conseguenza da gestire: il SIGINT del
+    terminale non raggiunge più il comando. Per questo QUALSIASI interruzione
+    dell'attesa — Ctrl-C compreso — termina l'albero prima di propagarsi: il
+    comportamento di prima (Ctrl-C ferma il comando) resta, e in più non lascia
+    processi indietro. Su Windows il comando resta nel gruppo della console (v.
+    sotto), quindi il Ctrl-C lo raggiunge come sempre.
+
+    Contratto identico a subprocess.run per ciò che i chiamanti usano: stdout e
+    stderr testuali SEPARATI (errors="replace"), returncode, e TimeoutExpired allo
+    scadere."""
+    # Gruppo proprio SOLO su POSIX, dove serve a os.killpg. Su Windows l'albero si
+    # termina per PID (taskkill /T) e il gruppo non serve; anzi farebbe danni: il
+    # comando in primo piano smetterebbe di ricevere il Ctrl-C della console, e
+    # l'attesa di flair su Windows non è garantita interrompibile — il Ctrl-C che
+    # oggi ferma il comando subito resterebbe inascoltato fino al timeout. Per i job
+    # in background quel distacco è voluto (_group_kwargs), per un comando in primo
+    # piano no: qui il comportamento della console resta quello di sempre.
+    group = {} if _IS_WINDOWS else _group_kwargs()
+    proc = subprocess.Popen(args, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, errors="replace", **group)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate_tree(proc, grace)
+        _drain(proc)
+        raise subprocess.TimeoutExpired(proc.args, timeout) from None
+    except BaseException:
+        # Ctrl-C (KeyboardInterrupt) o qualunque altra interruzione: il comando non
+        # deve sopravvivere a chi lo aspettava.
+        _terminate_tree(proc, grace)
+        _drain(proc)
+        raise
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
+
+def _drain(proc: subprocess.Popen) -> None:
+    """Chiude le pipe di un processo appena terminato, senza mai bloccare."""
+    try:
+        proc.communicate(timeout=2)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        for stream in (proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
 
 
 class Job:

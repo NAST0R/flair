@@ -281,8 +281,27 @@ def _build_http_client(cfg):
     if mod is None:  # pragma: no cover — l'SDK porta sempre httpx o httpx2
         raise RuntimeError("FLAIR_CA_BUNDLE requires the HTTP library of the openai SDK "
                            "(httpx, or httpx2 from openai 3.0): reinstall with `pip install -e .`.")
-    ctx = ssl.create_default_context(cafile=str(cfg.ca_bundle))
-    return mod.Client(verify=ctx, timeout=cfg.request_timeout)
+    return mod.Client(verify=_trust_context(str(cfg.ca_bundle)), timeout=cfg.request_timeout)
+
+
+def _trust_context(bundle: str) -> ssl.SSLContext:
+    """Le autorità di cui flair si fida quando è impostato un CA bundle: quelle
+    PUBBLICHE più quelle del bundle — IN AGGIUNTA, non al posto.
+
+    `create_default_context(cafile=…)` carica SOLO quel file (misurato: 150
+    autorità di default, una sola col bundle). Con il certificato del llama-server
+    nel bundle, passare a un endpoint pubblico — `/provider deepseek`, OpenRouter —
+    falliva la verifica TLS. Si parte da certifi, cioè da ciò di cui l'SDK si fida
+    quando nessun bundle è impostato, così il comportamento senza bundle e quello
+    con bundle differiscono solo per le autorità AGGIUNTE. Se certifi mancasse (è
+    una dipendenza di httpx, quindi non dovrebbe) si ripiega sull'archivio di sistema."""
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except ImportError:  # pragma: no cover
+        ctx = ssl.create_default_context()
+    ctx.load_verify_locations(cafile=bundle)
+    return ctx
 
 
 class OpenAICompatProvider(LLMProvider):

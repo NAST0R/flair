@@ -2904,6 +2904,7 @@ def test_english_surface():
         _ATTACHED_IMAGES_PREFIX,
         _COMPACT_PROMPT,
         _CTX_NOTE,
+        _CTX_NOTE_COMPACTED,
         _CTX_NOTE_WARN,
         _IMAGE_REJECTED_NOTE,
         _SUMMARIZE_ON_PREFIX,
@@ -2919,6 +2920,7 @@ def test_english_surface():
         "istruzione summarize su prefisso": _SUMMARIZE_ON_PREFIX,
         "header allegati immagine": _ATTACHED_IMAGES_PREFIX,
         "nota contesto al modello": _CTX_NOTE,
+        "annuncio di compattazione al modello": _CTX_NOTE_COMPACTED,
         "nota di /remember al modello": _REMEMBER_PREFIX_CLI,
         "rimozione di /memory forget al modello": _FORGET_PREFIX_CLI,
         "avviso contesto al modello": _CTX_NOTE_WARN,
@@ -5753,9 +5755,16 @@ def test_readme_in_sync():
     # è proprio la deriva che ha motivato questo test).
     start = readme.index("| Command | Effect |")
     table = readme[start:readme.index("### One-shot", start)]
-    missing_cmds = [disp for _n, disp, _h, _m in _COMMANDS if disp not in table]
-    check("README: ogni comando del REPL è nella tabella dei comandi",
+    # Ogni comando su una RIGA PROPRIA della tabella, non solo «presente nel testo»:
+    # una tabella finita su un'unica riga (con «\n» letterali al posto degli a capo)
+    # conteneva ancora ogni comando, e la versione precedente di questa guardia la
+    # lasciava passare.
+    rows = [ln for ln in table.splitlines() if ln.startswith("| `")]
+    missing_cmds = [disp for _n, disp, _h, _m in _COMMANDS
+                    if not any(r.startswith(f"| `{disp}` |") for r in rows)]
+    check("README: ogni comando del REPL ha la sua riga nella tabella",
           missing_cmds == [], str(missing_cmds))
+    check("README: la tabella non contiene a capo letterali", "\\n|" not in table)
     check("README: la tabella cita anche le parole di uscita",
           "`exit`" in table and "quit" in table, table[-120:])
 
@@ -5814,6 +5823,130 @@ qwU9H2ukf6FGEe08wTTRxPumxPMnXBqURvEOS0vZEouFH7CtbVh/gyn4ugB9GCHu
 g3zx7oBE43tvQV+98IKccBPM3ohgQcpWYC8noklkjUcDHAdC58s7YWKSLygVYh4E
 mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
+
+
+def test_compaction_notice_and_last():
+    """1. Dopo una compattazione il modello vedeva ancora le note di contesto scritte
+    PRIMA («18k of 16k», «compaction is close») mentre il contesto reale era ~3k, e
+    continuava a comportarsi da saturo. Ora le note stantie spariscono e il riassunto
+    annuncia la compattazione con la cifra attuale.
+    2. /last mostra per intero una risposta passata: il recap della ripresa le
+    abbrevia a una riga."""
+    import io as _io
+    import os as _os
+    import tempfile as _tf
+
+    from rich.console import Console as _Console
+
+    from flair.cli import CLI
+    from flair.core.agent import _CTX_NOTE_COMPACTED
+
+    announce = _CTX_NOTE_COMPACTED.split("{", 1)[0]          # "[context compacted: …"
+    root = Path(_tf.mkdtemp(prefix="flair_compnote_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        for i in range(6):
+            (root / f"f{i}.py").write_text("x = 1\n" * 300, encoding="utf-8")
+
+        def scenario(tell: bool):
+            cfg = cfg_for(root)
+            cfg.context_tell_model = tell
+            cfg.context_window, cfg.compact_threshold_ratio, cfg.context_warn_ratio = 20_000, 0.80, 0.85
+            cfg.compact_keep_recent = 4
+
+            def u(n):
+                return Usage(prompt_tokens=n, total_tokens=n)
+            script = [LLMResponse(tool_calls=[tc("read_file", path=f"f{i}.py")], usage=u(n))
+                      for i, n in enumerate((8_000, 12_000, 15_500, 17_000))]
+            script += [LLMResponse(content="RIASSUNTO del lavoro.", usage=u(17_500)),
+                       LLMResponse(tool_calls=[tc("read_file", path="f5.py")], usage=u(4_000)),
+                       LLMResponse(content="fatto", usage=u(4_500))]
+            prov = FakeProvider(script)
+            ag = coding_agent.build(cfg, prov)
+            res = ag.run("leggi i file")
+            first = next(i for i, req in enumerate(prov.seen)
+                         if any("RIASSUNTO" in str(m.get("content")) for m in req))
+            return ag, prov, res, first
+
+        ag, prov, res, i = scenario(tell=True)
+        req = prov.seen[i]
+        check("compattazione: il turno si conclude", res.stopped_reason == "done", res.stopped_reason)
+        stale = [m for m in req if m.get("role") == "tool" and "[context:" in str(m.get("content"))]
+        check("compattazione: nessuna nota di contesto STANTIA nella prima richiesta dopo",
+              stale == [], str([str(m["content"])[-80:] for m in stale]))
+        summary = next(str(m["content"]) for m in req if "RIASSUNTO" in str(m.get("content")))
+        check("compattazione: il riassunto annuncia che è appena avvenuta",
+              announce in summary and "earlier context figures no longer apply" in summary, summary[-200:])
+        used = int(summary[summary.index("now ") + 4:].split("k", 1)[0])
+        check("compattazione: con la cifra ATTUALE, sotto la soglia", used < 16, str(used))
+        fresh = [str(m["content"]) for m in prov.seen[i + 1]
+                 if m.get("role") == "tool" and "[context:" in str(m.get("content"))]
+        check("compattazione: al passo dopo arriva la nota fresca", bool(fresh))
+        check("compattazione: la richiesta successiva estende la precedente (cache)",
+              prov.seen[i + 1][:len(req)] == req)
+        check("compattazione: l'avviso di soglia è riarmato", ag._ctx_warned_model is False)
+
+        # Knob spento: il modello non vede cifre, quindi nessun annuncio.
+        ag_off, prov_off, _res, j = scenario(tell=False)
+        check("compattazione: col knob spento nessun annuncio",
+              not any(announce in str(m.get("content")) for m in prov_off.seen[j]))
+
+        # ── /last ────────────────────────────────────────────────────────────
+        cli = CLI(cfg_for(root))
+        cli.console = _Console(file=_io.StringIO(), width=200)
+
+        def out() -> str:
+            text = cli.console.file.getvalue()
+            cli.console.file.truncate(0)
+            cli.console.file.seek(0)
+            return text
+
+        long_reply = "Prima risposta. " + " ".join(f"parola{i}" for i in range(300)) + " FINE-PRIMA"
+        cli.convo.messages[:] = [
+            {"role": "user", "content": "primo task"},
+            {"role": "assistant", "content": "leggo il file",
+             "tool_calls": [{"id": "c1", "type": "function",
+                             "function": {"name": "read_file", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "contenuto"},
+            {"role": "assistant", "content": long_reply},
+            {"role": "user", "content": "secondo task"},
+            {"role": "assistant", "content": "Seconda risposta, l'ultima."},
+        ]
+        before = [dict(m) for m in cli.convo.messages]
+        # Il finto provider, a copione esaurito, RISPONDE invece di fallire: per
+        # dimostrare che /last non chiama il modello si controlla che non abbia
+        # ricevuto nessuna richiesta.
+        watchers = [FakeProvider([]) for _ in cli.agents]
+        for ag2, w in zip(cli.agents.values(), watchers, strict=True):
+            ag2.provider = w
+        cli._dispatch("/last")
+        shown = out()
+        check("last: mostra l'ultima risposta", "Seconda risposta, l'ultima." in shown, shown[:200])
+        check("last: dice quale risposta è", "reply 2 of 2" in shown, shown[:200])
+        cli._dispatch("/last 2")
+        shown2 = " ".join(out().split())
+        check("last: per intero, senza troncamenti (oltre i 400 caratteri del recap)",
+              "parola299" in shown2 and "FINE-PRIMA" in shown2 and "…" not in shown2, shown2[-120:])
+        check("last: i messaggi con tool call non contano come risposte",
+              "leggo il file" not in shown2)
+        cli._dispatch("/last 5")
+        check("last: oltre il numero di risposte lo dice", "there are 2 replies" in out())
+        cli._dispatch("/last abc")
+        check("last: argomento non valido → uso", "usage: /last" in out())
+        check("last: sola lettura — conversazione intatta", cli.convo.messages == before)
+        check("last: nessuna richiesta al modello", all(w.seen == [] for w in watchers))
+
+        # Dopo una compattazione le risposte vecchie sono nel riassunto: lo dice.
+        cli.convo.messages[:] = [{"role": "user", "content": "[Summary of the work done so far]\n\nx"},
+                                 {"role": "assistant", "content": "unica rimasta"}]
+        cli._dispatch("/last 3")
+        check("last: segnala le risposte compattate nel riassunto", "compacted into the summary" in out())
+        cli.convo.messages[:] = []
+        cli._dispatch("/last")
+        check("last: conversazione vuota → lo dice", "has not replied" in out())
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_process_runner_and_trust():
@@ -7021,6 +7154,7 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_compaction_notice_and_last()
     test_process_runner_and_trust()
     test_memory_forget()
     test_quality_of_life()

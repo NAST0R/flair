@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
@@ -84,6 +85,15 @@ _IMAGE_REJECTED_NOTE = "[image removed: the endpoint rejected it]"
 _INTERJECT_PREFIX = "[The user interrupted you to say: "
 # Contatore del contesto mostrato AL MODELLO (opt-in, FLAIR_CTX_TELL_MODEL).
 _CTX_NOTE = "[context: {used} of {limit} used before automatic compaction]"
+# Appesa al riassunto quando la compattazione avviene: senza, nella prima richiesta
+# successiva il modello vedeva solo le note scritte PRIMA — «18k of 16k», «compaction
+# is close» — mentre il contesto reale era ~3k, e continuava a comportarsi da saturo.
+_CTX_NOTE_COMPACTED = (
+    "[context compacted: the older part of this conversation was just replaced by the "
+    "summary above, so earlier context figures no longer apply — now {used} of {limit} "
+    "used before the next automatic compaction]")
+# Le note di contesto stanno sempre in CODA a un risultato di tool, su una riga sola.
+_CTX_NOTE_TAIL = re.compile(r"\n\[context: [^\n]*\]\Z")
 _CTX_NOTE_WARN = (
     "[context: {used} of {limit} — automatic compaction is close. It replaces the "
     "older part of this conversation with a summary, so whatever you want to keep "
@@ -486,6 +496,39 @@ class Agent:
                 return
         self.convo.messages.append({"role": "user", "content": text})
 
+    @staticmethod
+    def _drop_context_notes(messages: list[dict]) -> None:
+        """Toglie le note di contesto dai messaggi che sopravvivono a una
+        compattazione: descrivono un contesto che non esiste più. Era il difetto:
+        nella prima richiesta dopo la compattazione il modello leggeva «18k of 16k»
+        e «compaction is close» mentre il contesto reale era ~3k.
+
+        CACHE: nessun costo aggiuntivo. La compattazione sostituisce già tutto ciò
+        che segue il system prompt con un riassunto nuovo, quindi i messaggi
+        conservati verranno comunque rielaborati dal server."""
+        for m in messages:
+            content = m.get("content")
+            if m.get("role") == "tool" and isinstance(content, str):
+                m["content"] = _CTX_NOTE_TAIL.sub("", content)
+
+    def _announce_compaction(self) -> None:
+        """Dice al modello che la compattazione è appena avvenuta, con la cifra
+        vera — solo se FLAIR_CTX_TELL_MODEL è attivo, cioè quando il modello sta
+        ragionando sul proprio budget di contesto. Appesa al messaggio di riassunto,
+        che è nuovo: nessun effetto sulla cache. Riarma anche l'avviso di soglia: il
+        contesto è tornato piccolo, e se nello stesso turno risale l'avviso deve
+        poter scattare di nuovo."""
+        self._ctx_warned_model = False
+        if not getattr(self.cfg, "context_tell_model", False) or not self.convo.messages:
+            return
+        head = self.convo.messages[0]
+        if not isinstance(head.get("content"), str):
+            return
+        threshold = self.cfg.compact_threshold
+        used = f"{self._ctx_estimate() / 1000:.0f}k"
+        note = _CTX_NOTE_COMPACTED.format(used=used, limit=f"{threshold / 1000:.0f}k")
+        head["content"] = f"{head['content']}\n\n{note}"
+
     def _tell_context(self) -> None:
         """Fa vedere al MODELLO quanto contesto resta, se FLAIR_CTX_TELL_MODEL è
         attivo: così può valutare da sé quando consolidare ciò che ha scoperto,
@@ -735,12 +778,14 @@ class Agent:
         # Il system prompt non è nella storia (lo antepone ogni agente): qui sostituiamo
         # solo la parte vecchia con UN messaggio di riassunto. La testa resta stabile.
         self._note_prefix_break()
+        self._drop_context_notes(tail)
         self.convo.messages = (
             [{"role": "user", "content": _SUMMARY_HEADER + summary}]
             + tail
         )
         self.convo.last_prompt_tokens = 0
         self.convo.sent_upto = 0
+        self._announce_compaction()
         if self.on_compact:
             self.on_compact(before, len(self.convo.messages))
         return True

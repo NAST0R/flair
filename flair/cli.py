@@ -192,6 +192,7 @@ _COMMANDS: tuple[tuple[str, str, str, str], ...] = (
     ("think-model", "/think-model <name>", "switch the thinking model at runtime", "_cmd_think_model"),
     ("compact", "/compact", "compact the active agent's context now", "_cmd_compact"),
     ("context", "/context", "what is filling the context, by category", "_cmd_context"),
+    ("last", "/last [n]", "show the agent's last reply in full (or the n-th last)", "_cmd_last"),
     ("rewind", "/rewind [n|files]", "undo the file edits of the last n turns (and the conversation)", "_cmd_rewind"),
     ("diff", "/diff", "everything flair changed on disk in this session", "_cmd_diff"),
     ("cost", "/cost", "token/cost summary for the session", "_cmd_cost"),
@@ -1148,6 +1149,41 @@ class CLI:
         body = "\n".join(f"  {_job_line(j)}" for j in rows)
         running = sum(1 for j in rows if j.running)
         self.console.print(f"[dim]{len(rows)} job(s), {running} running:[/dim]\n{body}\n")
+
+    def _cmd_last(self, arg: str) -> None:
+        """Mostra per intero una risposta passata dell'agente. Il recap alla ripresa
+        di una sessione le abbrevia a una riga (con «…»), e per ricostruire cosa è
+        successo serve il testo completo. Sono «risposte» i messaggi dell'agente con
+        testo e SENZA tool call: quelli intermedi («leggo il file…») accompagnano
+        un'azione, non sono ciò che si vuole rileggere.
+
+        Solo lettura: nessuna chiamata al modello, conversazione e cache intatte."""
+        sel = arg.strip()
+        if sel and (not sel.isdigit() or int(sel) < 1):
+            self.console.print("[dim]usage: /last  ·  /last <n>  (1 = the last reply, 2 = the one "
+                               "before, …)[/dim]\n")
+            return
+        n = int(sel) if sel else 1
+        replies = [text for m in self.convo.messages
+                   if m.get("role") == "assistant" and not m.get("tool_calls")
+                   and (text := content_text(m.get("content")).strip())]
+        compacted = any(m.get("role") == "user" and
+                        content_text(m.get("content")).startswith(_SUMMARY_HEADER.strip())
+                        for m in self.convo.messages)
+        if n > len(replies):
+            have = (f"there are {len(replies)} replies in this conversation" if replies
+                    else "the agent has not replied in this conversation yet")
+            tail = (" — older ones were compacted into the summary, which /last cannot expand"
+                    if compacted else "")
+            self.console.print(f"[dim]{have}{tail}.[/dim]\n")
+            return
+        index = len(replies) - n + 1
+        self.console.print(Panel(
+            Markdown(replies[-n]),
+            title=f"[bold cyan]flair · reply {index} of {len(replies)}[/bold cyan]",
+            border_style="cyan", padding=(1, 2),
+        ))
+        self.console.print()
 
     def _cmd_rewind(self, arg: str) -> None:
         """Riporta i file — e, se possibile, la conversazione — a prima degli ultimi

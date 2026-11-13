@@ -13,6 +13,7 @@ import os
 import platform
 import subprocess
 import sys
+import tempfile
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -294,7 +295,8 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
     destructive=True,
 )
 def run_command(ctx: ToolContext, command: str, timeout: int = 60) -> str:
-    return shell.run_command_impl(command, timeout, cwd=None, max_chars=ctx.cfg.command_max_chars)
+    return shell.run_command_impl(command, timeout, cwd=None, max_chars=ctx.cfg.command_max_chars,
+                                  out_dir=_output_dir())
 
 
 # ── run_powershell (script su file temporaneo, pulizia garantita) ─────────────
@@ -324,7 +326,8 @@ def run_powershell(ctx: ToolContext, script: str, timeout: int = 60) -> str:
         return "❌ PowerShell not found on this system."
     except Exception as exc:  # noqa: BLE001
         return f"❌ Error running the PowerShell script: {exc}"
-    return shell.format_command_output(proc, None, ctx.cfg.command_max_chars, hint="filter the output")
+    return shell.format_command_output(proc, None, ctx.cfg.command_max_chars, hint="filter the output",
+                                       out_dir=_output_dir())
 
 
 # ── system_info ──────────────────────────────────────────────────────────────
@@ -367,6 +370,12 @@ def get_datetime(ctx: ToolContext) -> str:
 
 
 # ── clipboard ────────────────────────────────────────────────────────────────
+
+def _output_dir() -> Path:
+    """Dove l'agente generico salva gli output completi dei comandi troncati: non ha
+    una radice di progetto, e può leggere ovunque, quindi la cartella temporanea."""
+    return Path(tempfile.gettempdir()) / "flair" / shell.OUTPUT_DIRNAME
+
 
 def _clipboard_get() -> tuple[bool, str]:
     try:

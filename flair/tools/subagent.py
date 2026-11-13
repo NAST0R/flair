@@ -11,6 +11,7 @@ leva principale di economia di token sui task grandi — più una capacità in p
 from __future__ import annotations
 
 from ..core.tool import ToolContext, tool
+from ..llm.base import side_requests
 
 
 def _footer(steps: int) -> str:
@@ -46,7 +47,11 @@ def explore(ctx: ToolContext, task: str) -> str:
     # contesto (le sue letture non entrano nel contesto del genitore).
     sub = explorer.build(ctx.cfg, ctx.provider, conversation=Conversation())
     steps_cap = getattr(ctx.cfg, "explorer_max_steps", 20)
-    result = sub.run(task, max_steps=steps_cap)
+    # L'intera esplorazione è traffico LATERALE: il sub-agente ha un system prompt e
+    # una conversazione suoi, che su un server locale a slot singolo sostituirebbero
+    # in cache la conversazione principale (v. llm.base.side_requests).
+    with side_requests(ctx.provider):
+        result = sub.run(task, max_steps=steps_cap)
 
     # Riporta i token del sub-agente al genitore tramite il contesto: sarà l'agente
     # a sommarli UNA volta sia al turno sia al totale di sessione (contabilità

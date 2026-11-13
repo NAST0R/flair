@@ -180,6 +180,16 @@ CATALOG: tuple[Field, ...] = (
           "when to consolidate what it found instead of discovering it after the "
           "compaction. Append-only by design: it never rewrites what was already "
           "sent, so the prefix cache is untouched. false = counters only on screen."),
+    Field("Local inference", "LOCAL_SLOT_MAIN", "int", None,
+          "llama-server slot for the MAIN conversation (sent as id_slot). The slot "
+          "keeps the evaluated prompt in its KV cache: pinning the conversation to "
+          "one slot and side requests to another stops them from evicting each "
+          "other. Needs a server started with at least two slots (--parallel 2, "
+          "ideally --kv-unified). Leave empty to let the server choose.", min=0),
+    Field("Local inference", "LOCAL_SLOT_SIDE", "int", None,
+          "llama-server slot for SIDE requests — the explore sub-agent, the router, "
+          "the fallback summary — whose prompt differs from the conversation. Must "
+          "differ from LOCAL_SLOT_MAIN to have any effect.", min=0),
     Field("Coding", "FLAIR_POST_EDIT_CMD", "str", None,
           "Command run on every file the coding agent edits, e.g. "
           "`ruff check {path}` or `python -m py_compile {path}` ({path} is the "

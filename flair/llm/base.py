@@ -20,12 +20,15 @@ Principi:
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib
 import json
 import logging
 import random
 import re
 import ssl
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -304,6 +307,75 @@ def _trust_context(bundle: str) -> ssl.SSLContext:
     return ctx
 
 
+def _fingerprint(obj) -> str:
+    return hashlib.sha1(json.dumps(obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
+class PrefixWatch:
+    """Riconosce quando una richiesta della conversazione principale NON estende la
+    precedente — cioè quando il server deve rielaborare il prompt da capo invece di
+    riusare la cache — e dice perché.
+
+    In locale è la differenza fra una risposta immediata e minuti di prefill, e le
+    cause possibili sono poche: il system prompt è cambiato (un altro agente, la
+    memoria aggiornata a un confine), l'elenco dei tool è cambiato, la storia è
+    stata riscritta (compattazione, potatura, /rewind), oppure nel mezzo è passata
+    una richiesta LATERALE — sub-agente, router, riassunto di ripiego — che su un
+    server con un solo slot sostituisce la conversazione in cache. Le prime tre le
+    decide flair, la quarta dipende dal server: distinguerle è ciò che serve per
+    sapere dove intervenire. Costo: un hash per messaggio, trascurabile rispetto a
+    una chiamata al modello."""
+
+    def __init__(self) -> None:
+        self._main: dict[str, tuple[str, list[str]]] = {}   # modello → (tool, messaggi)
+        self._last_lane = "main"
+
+    def observe(self, lane: str, model: str, messages: list[dict], tools,
+                isolated: bool) -> str | None:
+        previous_lane, self._last_lane = self._last_lane, lane
+        if lane != "main":
+            return None
+        tools_fp = _fingerprint(tools or [])
+        fps = [_fingerprint(m) for m in messages]
+        before = self._main.get(model)
+        self._main[model] = (tools_fp, fps)
+        if before is None:
+            return None
+        if previous_lane != "main" and not isolated:
+            return ("a side request (sub-agent, router or fallback summary) ran in between: "
+                    "on a single-slot local server it replaces the cached conversation "
+                    "(see LOCAL_SLOT_MAIN / LOCAL_SLOT_SIDE)")
+        old_tools, old = before
+        if tools_fp != old_tools:
+            return "the tool list changed"
+        for i, (a, b) in enumerate(zip(old, fps, strict=False)):
+            if a != b:
+                if i == 0:
+                    return "the system prompt changed (another agent, or the memory was refreshed)"
+                return (f"the conversation changed at message {i} of {len(old)} "
+                        "(compaction, pruning or /rewind)")
+        if len(fps) < len(old):
+            return "the conversation got shorter (/rewind or /reset)"
+        return None
+
+
+@contextlib.contextmanager
+def side_requests(provider):
+    """Marca come LATERALI le richieste fatte dentro il blocco: quelle con un prompt
+    diverso dalla conversazione principale (sub-agente, router, riassunto di
+    ripiego). Funziona con qualunque oggetto — un provider finto o None restano
+    intatti — perché la firma di `complete()` non cambia."""
+    enter = getattr(provider, "_enter_side", None)
+    if enter is None:
+        yield
+        return
+    enter()
+    try:
+        yield
+    finally:
+        provider._leave_side()
+
+
 class OpenAICompatProvider(LLMProvider):
     """Provider per qualsiasi backend compatibile OpenAI Chat Completions."""
 
@@ -316,6 +388,13 @@ class OpenAICompatProvider(LLMProvider):
         pc = cfg.active
         self._client = OpenAI(api_key=pc.api_key, base_url=pc.base_url,
                               timeout=cfg.request_timeout, http_client=_build_http_client(cfg))
+        # Corsie e sentinella del prefisso (v. PrefixWatch). `prefix_events` raccoglie
+        # i motivi per cui, nel turno in corso, il prompt è ripartito da capo: lo
+        # legge e lo svuota chi presenta il turno all'utente.
+        self._side_depth = 0
+        self._lane_lock = threading.Lock()
+        self._prefix_watch = PrefixWatch()
+        self.prefix_events: list[str] = []
 
     def is_reasoning_model(self, model: str) -> bool:
         return bool(self.reasoning_regex and self.reasoning_regex.search(model))
@@ -328,6 +407,31 @@ class OpenAICompatProvider(LLMProvider):
     # Le fasce orarie peak/off-peak sono un attributo del listino UFFICIALE
     # DeepSeek: solo quel provider (su quell'endpoint) le attiva. Default: flat.
     banded_pricing: bool = False
+
+    # ── corsie: conversazione principale e richieste laterali ───────────────
+    # Contatore e non flag: più `explore` possono girare in parallelo, e la corsia
+    # resta laterale finché ANCHE UNO è attivo (l'agente principale, che aspetta i
+    # propri tool, in quel momento non fa richieste).
+    def _enter_side(self) -> None:
+        with self._lane_lock:
+            self._side_depth += 1
+
+    def _leave_side(self) -> None:
+        with self._lane_lock:
+            self._side_depth = max(0, self._side_depth - 1)
+
+    @property
+    def lane(self) -> str:
+        return "side" if self._side_depth else "main"
+
+    def _apply_lane(self, params: dict, lane: str) -> None:
+        """Aggancio per i provider che sanno instradare le corsie (v. LocalProvider)."""
+
+    def _lanes_isolated(self) -> bool:
+        """Le richieste laterali NON toccano la cache della conversazione principale?
+        Vero per le API ospitate (cache per prefisso, non per slot); un server locale
+        lo garantisce solo con due slot distinti configurati."""
+        return True
 
     def _build_params(self, messages, tools, think, max_tokens,
                       tool_choice: str | None = None) -> dict[str, Any]:
@@ -380,6 +484,12 @@ class OpenAICompatProvider(LLMProvider):
         tool_choice: str | None = None,
     ) -> LLMResponse:
         params = self._build_params(messages, tools, think, max_tokens, tool_choice)
+        lane = self.lane
+        self._apply_lane(params, lane)
+        restart = self._prefix_watch.observe(lane, params["model"], messages, tools,
+                                             self._lanes_isolated())
+        if restart and restart not in self.prefix_events:
+            self.prefix_events.append(restart)
 
         if stream and on_delta is not None:
             try:

@@ -24,6 +24,8 @@ import logging
 import re
 import weakref
 
+from ..llm.base import side_requests
+
 log = logging.getLogger(__name__)
 
 _CODE_HINTS = re.compile(
@@ -163,13 +165,16 @@ def classify(text: str, provider, last_agent: str | None = None, convo=None) -> 
     if last_agent in ("coding", "general"):
         hint = f"\n\n(Current mode: {last_agent}. Keep it if the request is consistent.)"
     try:
-        resp = provider.complete(
-            [{"role": "system", "content": _ROUTER_PROMPT},
-             {"role": "user", "content": text[:600] + hint}],
-            tools=None,
-            think=False,
-            max_tokens=2,
-        )
+        # Richiesta LATERALE: un prompt diverso dalla conversazione, che su un server
+        # locale a slot singolo ne sostituirebbe la cache (v. llm.base.side_requests).
+        with side_requests(provider):
+            resp = provider.complete(
+                [{"role": "system", "content": _ROUTER_PROMPT},
+                 {"role": "user", "content": text[:600] + hint}],
+                tools=None,
+                think=False,
+                max_tokens=2,
+            )
         if convo is not None:
             convo.total_usage = convo.total_usage + resp.usage
         if _reasoned_instead_of_answering(resp):

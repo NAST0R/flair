@@ -320,7 +320,9 @@ def write_file(ctx: ToolContext, path: str, content: str, append: bool = False) 
     destructive=True,
 )
 def run_command(ctx: ToolContext, command: str, timeout: int = 120) -> str:
-    return shell.run_command_impl(command, timeout, cwd=str(ctx.cfg.root), max_chars=ctx.cfg.command_max_chars)
+    root = Path(ctx.cfg.root)
+    return shell.run_command_impl(command, timeout, cwd=str(root), max_chars=ctx.cfg.command_max_chars,
+                                  out_dir=root / ".flair" / shell.OUTPUT_DIRNAME, root=root)
 
 
 @tool(

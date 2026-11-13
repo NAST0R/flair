@@ -22,6 +22,9 @@ import platform
 import re
 import subprocess
 import tempfile
+import time
+import uuid
+from pathlib import Path
 
 from . import fs
 from .jobs import run_bounded
@@ -83,17 +86,61 @@ def run_shell(command: str, timeout: int, cwd: str | None = None) -> subprocess.
     return run_bounded(command, shell=True, timeout=timeout, cwd=cwd)
 
 
+OUTPUT_DIRNAME = "cmd-output"      # presente in fs.NOISE_DIRS: le ricerche lo saltano
+_KEEP_OUTPUTS = 20                 # output completi conservati per cartella
+
+
+def save_full_output(text: str, out_dir: Path) -> Path | None:
+    """Salva l'output COMPLETO di un comando il cui risultato è stato troncato.
+
+    Senza, l'eccedenza andava persa e l'unico rimedio era rilanciare il comando con
+    un filtro — cioè rieseguire una suite di test o una build per rileggerne la
+    coda. Con il file, il modello legge l'intervallo che gli serve o ci cerca
+    dentro. La cartella si auto-esclude da git (`.gitignore` con `*`) e conserva
+    solo gli ultimi output. Salvare è un di più: se fallisce, il comando no."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ignore = out_dir / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n", encoding="utf-8")
+        path = out_dir / f"cmd-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}.txt"
+        path.write_text(text, encoding="utf-8", errors="replace")
+        stale = sorted(out_dir.glob("cmd-*.txt"), key=lambda f: f.stat().st_mtime)[:-_KEEP_OUTPUTS]
+        for old in stale:
+            old.unlink(missing_ok=True)
+        return path
+    except OSError:
+        return None
+
+
 def format_command_output(proc: subprocess.CompletedProcess, command: str | None,
-                          max_chars: int, hint: str = "") -> str:
+                          max_chars: int, hint: str = "", out_dir: Path | None = None,
+                          root: Path | None = None) -> str:
     """Compone l'output di un processo (stdout + eventuale stderr + exit code) e lo
     tronca. Se ``command`` è dato, antepone la riga ``$ command``. Unico punto per
-    questa formattazione, condiviso da run_command (coding e generico) e PowerShell."""
+    questa formattazione, condiviso da run_command (coding e generico) e PowerShell.
+
+    Con ``out_dir``, un output oltre il tetto viene salvato per intero e il
+    risultato dice dove: il percorso è relativo a ``root`` quando il file sta nella
+    radice del progetto (è la forma che i tool del coding agent accettano)."""
     out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
     header = (f"$ {command}\n" if command else "") + f"(exit code {proc.returncode})\n"
-    return fs._trunc(header + out.strip(), max_chars, hint=hint)
+    full = header + out.strip()
+    if out_dir is not None and len(full) > max_chars:
+        saved = save_full_output(full, out_dir)
+        if saved is not None:
+            try:
+                shown = saved.relative_to(root).as_posix() if root is not None else str(saved)
+            except ValueError:
+                shown = str(saved)
+            hint = (f"the full output ({len(full)} chars) is saved in {shown}: read it in "
+                    "ranges with read_file, or search it with grep, instead of re-running "
+                    "the command")
+    return fs._trunc(full, max_chars, hint=hint)
 
 
-def run_command_impl(command: str, timeout: int, cwd: str | None, max_chars: int) -> str:
+def run_command_impl(command: str, timeout: int, cwd: str | None, max_chars: int,
+                     out_dir: Path | None = None, root: Path | None = None) -> str:
     """Esegue un comando di shell e ne restituisce l'output formattato/troncato.
     Condivisa dai due agenti: cambia solo ``cwd`` (coding → radice del progetto;
     generico → directory di processo)."""
@@ -103,4 +150,5 @@ def run_command_impl(command: str, timeout: int, cwd: str | None, max_chars: int
         return f"❌ Command timed out after {timeout}s: {command}"
     except Exception as exc:  # noqa: BLE001
         return f"❌ Error running the command: {exc}"
-    return format_command_output(proc, command, max_chars, hint="filter or redirect the output")
+    return format_command_output(proc, command, max_chars, hint="filter or redirect the output",
+                                 out_dir=out_dir, root=root)

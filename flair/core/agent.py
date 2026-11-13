@@ -30,6 +30,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
 from ..llm import LLMProvider, LLMResponse, ToolCall, Usage, is_context_overflow
+from ..llm.base import side_requests
 from . import prune
 from .tool import ToolContext, ToolError, Toolset
 
@@ -830,13 +831,16 @@ class Agent:
 
     def _summarize_rendered(self, msgs: list[dict]) -> str:
         blob = self._render_for_summary(msgs)
-        resp = self.provider.complete(
-            [{"role": "system", "content": _COMPACT_PROMPT},
-             {"role": "user", "content": _SUMMARIZE_PREAMBLE + blob}],
-            tools=None,
-            think=False,
-            max_tokens=self.cfg.compact_summary_max_tokens,
-        )
+        # Laterale: questo riassunto ha un prompt proprio (quello sul prefisso in
+        # cache, invece, è la conversazione stessa e resta sulla corsia principale).
+        with side_requests(self.provider):
+            resp = self.provider.complete(
+                [{"role": "system", "content": _COMPACT_PROMPT},
+                 {"role": "user", "content": _SUMMARIZE_PREAMBLE + blob}],
+                tools=None,
+                think=False,
+                max_tokens=self.cfg.compact_summary_max_tokens,
+            )
         self.convo.total_usage = self.convo.total_usage + resp.usage
         return resp.content or "(summary unavailable)"
 

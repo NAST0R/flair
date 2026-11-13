@@ -303,6 +303,12 @@ class Config:
     # Controllo dopo ogni edit del coding agent (v. tools/post_edit.py): comando con
     # `{path}` (o il path in coda), eseguito sul file appena modificato; l'output
     # entra nel risultato del tool SOLO se fallisce. Vuoto = nessun controllo.
+    # Slot di llama-server per le due corsie (v. LocalProvider._apply_lane): la
+    # conversazione principale e le richieste laterali (sub-agente, router,
+    # riassunto di ripiego). None = non inviare `id_slot`, lascia scegliere al server.
+    local_slot_main: int | None = None
+    local_slot_side: int | None = None
+
     post_edit_cmd: str = ""
     post_edit_glob: str = "*"         # uno o più pattern separati da virgola (es. "*.py,*.pyi")
 
@@ -419,6 +425,17 @@ def _think_steps() -> str:
     return val
 
 
+def _opt_int(name: str) -> int | None:
+    """Intero facoltativo: variabile assente o vuota = None (parametro non inviato)."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer (got {raw!r})") from None
+
+
 def load_config() -> Config:
     provider = os.getenv("FLAIR_PROVIDER", "deepseek").strip().lower()
 
@@ -489,6 +506,8 @@ def load_config() -> Config:
         bg_keep_finished=_int("FLAIR_BG_KEEP_FINISHED", 5),
         context_warn_ratio=_float("FLAIR_CTX_WARN", 0.85),
         context_tell_model=_bool("FLAIR_CTX_TELL_MODEL", False),
+        local_slot_main=_opt_int("LOCAL_SLOT_MAIN"),
+        local_slot_side=_opt_int("LOCAL_SLOT_SIDE"),
         post_edit_cmd=os.getenv("FLAIR_POST_EDIT_CMD", ""),
         post_edit_glob=os.getenv("FLAIR_POST_EDIT_GLOB", "*"),
         root=Path(os.getenv("FLAIR_ROOT", ".")).expanduser().resolve(),

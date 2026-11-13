@@ -5825,6 +5825,259 @@ mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
 
 
+def test_prefix_watch_slots_and_saved_output():
+    """1. Sentinella del prefisso: dice quando una richiesta non estende la precedente
+    (il server rielabora il prompt da capo) e PERCHÉ — agente cambiato, tool
+    cambiati, storia riscritta, oppure una richiesta laterale passata nel mezzo.
+    2. Slot di llama-server: conversazione e richieste laterali su slot distinti, se
+    configurati; nulla viene inviato altrimenti.
+    3. L'output di un comando oltre il tetto viene salvato per intero invece di
+    andare perso (prima l'unico rimedio era rilanciare il comando)."""
+    import io as _io
+    import os as _os
+    import sys as _sys
+    import tempfile as _tf
+    from types import SimpleNamespace as _NS
+
+    from rich.console import Console as _Console
+
+    from flair.cli import CLI
+    from flair.llm.base import PrefixWatch, side_requests
+    from flair.llm.local import LocalProvider
+    from flair.tools import coding as _ct
+    from flair.tools import shell as _shell
+    from flair.tools import system as _st
+
+    sysm = {"role": "system", "content": "you are the coding agent"}
+    u1 = {"role": "user", "content": "ciao"}
+    a1 = {"role": "assistant", "content": "ok"}
+    u2 = {"role": "user", "content": "poi?"}
+    tools = [{"type": "function", "function": {"name": "read_file"}}]
+
+    # ── La sentinella, caso per caso ─────────────────────────────────────────
+    w = PrefixWatch()
+    check("watch: la prima richiesta non segnala nulla",
+          w.observe("main", "m", [sysm, u1], tools, True) is None)
+    check("watch: una richiesta che ESTENDE la precedente non segnala nulla",
+          w.observe("main", "m", [sysm, u1, a1, u2], tools, True) is None)
+    why = w.observe("main", "m", [{"role": "system", "content": "you are the GENERAL agent"}, u1, a1, u2],
+                    tools, True)
+    check("watch: system prompt cambiato (altro agente) → lo dice", why and "system prompt" in why, str(why))
+    w = PrefixWatch()
+    w.observe("main", "m", [sysm, u1], tools, True)
+    why = w.observe("main", "m", [sysm, u1, a1], [*tools, {"type": "function", "function": {"name": "x"}}], True)
+    check("watch: elenco dei tool cambiato → lo dice", why and "tool list" in why, str(why))
+    w = PrefixWatch()
+    w.observe("main", "m", [sysm, u1, a1, u2], tools, True)
+    why = w.observe("main", "m", [sysm, {"role": "user", "content": "[summary]"}, u2], tools, True)
+    check("watch: storia riscritta → indica da quale messaggio",
+          why and "changed at message 1 of 4" in why, str(why))
+    w = PrefixWatch()
+    w.observe("main", "m", [sysm, u1, a1, u2], tools, True)
+    why = w.observe("main", "m", [sysm, u1], tools, True)
+    check("watch: storia accorciata (/rewind) → lo dice", why and "shorter" in why, str(why))
+
+    # Una richiesta LATERALE nel mezzo: su slot singolo sfratta la cache.
+    w = PrefixWatch()
+    w.observe("main", "m", [sysm, u1], tools, False)
+    check("watch: le richieste laterali non vengono giudicate",
+          w.observe("side", "m", [{"role": "system", "content": "router"}], None, False) is None)
+    why = w.observe("main", "m", [sysm, u1, a1, u2], tools, False)
+    check("watch: principale dopo una laterale, slot NON isolati → sfratto segnalato",
+          why and "side request" in why and "LOCAL_SLOT_MAIN" in why, str(why))
+    w = PrefixWatch()
+    w.observe("main", "m", [sysm, u1], tools, True)
+    w.observe("side", "m", [{"role": "system", "content": "router"}], None, True)
+    check("watch: con le corsie isolate la laterale non conta",
+          w.observe("main", "m", [sysm, u1, a1, u2], tools, True) is None)
+    w = PrefixWatch()
+    w.observe("main", "fast", [sysm, u1], tools, True)
+    check("watch: un altro modello ha la sua cache (nessun falso allarme sul think model)",
+          w.observe("main", "think", [sysm, u1, a1], tools, True) is None)
+
+    # ── side_requests: non tocca la firma di complete(), regge qualunque oggetto ─
+    with side_requests(None):
+        pass
+    fake = FakeProvider([])
+    with side_requests(fake):
+        check("corsie: un provider finto resta intatto", not hasattr(fake, "_side_depth"))
+
+    for key in ("LOCAL_SLOT_MAIN", "LOCAL_SLOT_SIDE"):
+        _os.environ.pop(key, None)
+    cfg = cfg_for(Path("."))
+    cfg.provider = "local"
+    local = LocalProvider(cfg)
+    check("corsie: di default la corsia è la principale", local.lane == "main")
+    with side_requests(local):
+        check("corsie: dentro il blocco è laterale", local.lane == "side")
+        with side_requests(local):       # due explore in parallelo
+            pass
+        check("corsie: resta laterale finché ANCHE UNO è attivo", local.lane == "side")
+    check("corsie: all'uscita torna principale", local.lane == "main")
+
+    # ── Slot: nulla inviato se non configurati; distinti se configurati ──────
+    params: dict = {}
+    local._apply_lane(params, "main")
+    check("slot: non configurati → nessun parametro inviato (richiesta identica a prima)",
+          params == {} and local._lanes_isolated() is False)
+    cfg.local_slot_main, cfg.local_slot_side = 0, 1
+    main_p: dict = {}
+    side_p: dict = {"extra_body": {"altro": 1}}
+    local._apply_lane(main_p, "main")
+    local._apply_lane(side_p, "side")
+    check("slot: la conversazione principale va sul suo slot", main_p == {"extra_body": {"id_slot": 0}})
+    check("slot: le richieste laterali sull'altro, senza perdere il resto",
+          side_p == {"extra_body": {"altro": 1, "id_slot": 1}})
+    check("slot: due slot distinti = corsie isolate", local._lanes_isolated() is True)
+    cfg.local_slot_side = 0
+    check("slot: stesso slot per entrambe = NON isolate", local._lanes_isolated() is False)
+
+    # Percorso REALE: ciò che parte verso l'SDK, e l'evento raccolto.
+    cfg.local_slot_main, cfg.local_slot_side = 0, 1
+    rec = _Recorder()
+    local._client = _NS(chat=_NS(completions=rec))
+    local.complete([sysm, u1], tools=tools)
+    check("slot: nella richiesta reale compare id_slot della corsia principale",
+          (rec.kwargs.get("extra_body") or {}).get("id_slot") == 0, str(rec.kwargs.get("extra_body")))
+    with side_requests(local):
+        local.complete([{"role": "system", "content": "router"}, u1])
+    check("slot: e quello laterale dentro il blocco",
+          (rec.kwargs.get("extra_body") or {}).get("id_slot") == 1, str(rec.kwargs.get("extra_body")))
+    local.complete([sysm, u1, a1, u2], tools=tools)
+    check("slot: con gli slot distinti nessuno sfratto segnalato", local.prefix_events == [])
+
+    # I TRE punti di chiamata laterali usano davvero la corsia laterale: lo si legge
+    # dallo slot che parte nella richiesta reale. (Verificare solo il meccanismo non
+    # basta: tolto il marcatore dal router, nessun test se ne accorgeva.)
+    from flair.core import router as _router
+    from flair.tools import subagent as _subagent
+
+    def slot_of_last_request() -> object:
+        return (rec.kwargs.get("extra_body") or {}).get("id_slot")
+
+    _router.classify("sistema il bug in main.py", local)
+    check("corsie: il router viaggia sulla corsia laterale", slot_of_last_request() == 1,
+          str(rec.kwargs.get("extra_body")))
+    check("corsie: e dopo il router si torna sulla principale", local.lane == "main")
+
+    sub_ctx = ToolContext(cfg=cfg, provider=local)
+    _subagent.explore(sub_ctx, task="dove sta la funzione main?")
+    check("corsie: il sub-agente explore viaggia sulla corsia laterale", slot_of_last_request() == 1,
+          str(rec.kwargs.get("extra_body")))
+
+    summarizer = coding_agent.build(cfg, local)
+    summarizer._summarize_rendered([u1, a1])
+    check("corsie: il riassunto di ripiego viaggia sulla corsia laterale", slot_of_last_request() == 1,
+          str(rec.kwargs.get("extra_body")))
+    local.complete([sysm, u1, a1, u2], tools=tools)
+    check("corsie: la conversazione torna sul suo slot", slot_of_last_request() == 0)
+    local.prefix_events.clear()
+
+    cfg2 = cfg_for(Path("."))
+    cfg2.provider = "local"
+    single = LocalProvider(cfg2)
+    single._client = _NS(chat=_NS(completions=_Recorder()))
+    single.complete([sysm, u1], tools=tools)
+    with side_requests(single):
+        single.complete([{"role": "system", "content": "router"}, u1])
+    single.complete([sysm, u1, a1, u2], tools=tools)
+    check("slot: senza pinning, la laterale nel mezzo viene segnalata UNA volta",
+          len(single.prefix_events) == 1 and "side request" in single.prefix_events[0],
+          str(single.prefix_events))
+    ds = DeepSeekProvider(cfg_for(Path(".")))
+    ds_rec = _Recorder()
+    ds._client = _NS(chat=_NS(completions=ds_rec))
+    ds.complete([sysm, u1], tools=tools)
+    with side_requests(ds):
+        ds.complete([{"role": "system", "content": "router"}, u1])
+    ds.complete([sysm, u1, a1, u2], tools=tools)
+    check("slot: le API ospitate non ricevono id_slot e non segnalano sfratti",
+          "id_slot" not in str(ds_rec.kwargs) and ds.prefix_events == [], str(ds.prefix_events))
+
+    root = Path(_tf.mkdtemp(prefix="flair_watch_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        # ── Il CLI riporta il motivo a fine turno, una volta ─────────────────
+        cli = CLI(cfg_for(root))
+        cli.console = _Console(file=_io.StringIO(), width=220)
+
+        def out() -> str:
+            text = cli.console.file.getvalue()
+            cli.console.file.truncate(0)
+            cli.console.file.seek(0)
+            return " ".join(text.split())
+
+        cli.provider = FakeProvider([])
+        cli.provider.prefix_events = ["the system prompt changed (another agent, or the memory was refreshed)"]
+        cli._print_turn(Usage(), 1, "done")
+        shown = out()
+        check("cli: a fine turno dice che il prompt è ripartito e perché",
+              "cache · the prompt was processed from scratch: the system prompt changed" in shown, shown)
+        check("cli: gli eventi vengono consumati", cli.provider.prefix_events == [])
+        cli._print_turn(Usage(), 1, "done")
+        check("cli: senza eventi nessuna riga", "cache ·" not in out())
+        cli.provider.prefix_events = ["the conversation changed at message 1 of 9 (compaction, pruning or /rewind)"]
+        cli._turn_rewrote = True
+        cli._print_turn(Usage(), 1, "done")
+        check("cli: dopo una compattazione già annunciata non lo ripete", "cache ·" not in out())
+        cli._turn_rewrote = False
+
+        # ── Output oltre il tetto: salvato per intero ────────────────────────
+        ctx = ToolContext(cfg=cfg_for(root))
+        ctx.cfg.command_max_chars = 600
+        py = f'"{_sys.executable}"'
+        # Il marcatore lo COMPONE il processo: scritto per intero nel comando
+        # comparirebbe anche nella riga «$ comando» che apre il risultato.
+        noisy = _ct.run_command(ctx, command=f"{py} -c \"print('riga\\n' * 400); print('CODA' + '-FINALE')\"")
+        check("output: il risultato è troncato come prima", "output truncated at 600 chars" in noisy)
+        check("output: e dice dove sta l'output completo",
+              "saved in .flair/cmd-output/cmd-" in noisy and "instead of re-running" in noisy, noisy[-220:])
+        check("output: la coda NON era nel risultato troncato", "CODA-FINALE" not in noisy)
+        rel = noisy.split("saved in ", 1)[1].split(":", 1)[0]
+        saved = root / rel
+        check("output: il file esiste e contiene TUTTO",
+              saved.is_file() and "CODA-FINALE" in saved.read_text(encoding="utf-8"), rel)
+        check("output: la cartella si auto-esclude da git",
+              (saved.parent / ".gitignore").read_text(encoding="utf-8").strip() == "*")
+        check("output: read_file lo legge col percorso indicato",
+              "riga" in _ct.read_file(ctx, path=rel))
+        check("output: grep ci cerca dentro, indicandone il percorso",
+              "CODA-FINALE" in _ct.grep(ctx, pattern="CODA-FINALE", path=rel))
+        (root / "src.py").write_text("x = 'CODA-FINALE'\n", encoding="utf-8")
+        wide = _ct.grep(ctx, pattern="CODA-FINALE")
+        check("output: una ricerca su tutto il progetto NON entra negli output salvati",
+              "src.py" in wide and "cmd-output" not in wide, wide)
+
+        quiet = _ct.run_command(ctx, command=f"{py} -c \"print('poco')\"")
+        check("output: sotto il tetto nessun file in più",
+              "saved in" not in quiet and len(list(saved.parent.glob("cmd-*.txt"))) == 1)
+
+        # Conservazione: solo gli ultimi.
+        for i in range(25):
+            _shell.save_full_output(f"vecchio {i}", saved.parent)
+        check("output: si conservano solo gli ultimi", len(list(saved.parent.glob("cmd-*.txt"))) == 20)
+
+        # Salvataggio impossibile: il comando NON fallisce, torna il suggerimento di prima.
+        blocker = root / "blocked"
+        blocker.write_text("non è una cartella", encoding="utf-8")
+        proc = _NS(stdout="z" * 2000, stderr="", returncode=0)
+        fallback = _shell.format_command_output(proc, "cmd", 300, hint="filter or redirect the output",
+                                                out_dir=blocker / "sub", root=root)
+        check("output: se non si può salvare resta il comportamento di prima",
+              "filter or redirect the output" in fallback and "saved in" not in fallback, fallback[-120:])
+
+        # L'agente generico non ha una radice: cartella temporanea, percorso assoluto.
+        gctx = ToolContext(cfg=cfg_for(root))
+        gctx.cfg.command_max_chars = 600
+        gen = _st.run_command(gctx, command=f"{py} -c \"print('riga\\n' * 400)\"")
+        gpath = Path(gen.split("saved in ", 1)[1].split(": read it", 1)[0])
+        check("output: l'agente generico salva in una cartella temporanea, percorso assoluto",
+              gpath.is_absolute() and gpath.is_file() and gpath.parent.name == "cmd-output", str(gpath))
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_compaction_notice_and_last():
     """1. Dopo una compattazione il modello vedeva ancora le note di contesto scritte
     PRIMA («18k of 16k», «compaction is close») mentre il contesto reale era ~3k, e
@@ -7154,6 +7407,7 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_prefix_watch_slots_and_saved_output()
     test_compaction_notice_and_last()
     test_process_runner_and_trust()
     test_memory_forget()

@@ -30,6 +30,10 @@ NOISE_DIRS = {
     "__pycache__", ".git", "node_modules", "venv", ".venv", "build", "dist",
     ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".idea", ".vscode",
     "target", ".next", ".gradle", "$RECYCLE.BIN", "System Volume Information",
+    # Output completi dei comandi salvati da flair (v. shell.save_full_output): le
+    # ricerche non devono entrarci da sole, o inquinerebbero ogni grep. Indicandone
+    # il percorso restano leggibili e cercabili.
+    "cmd-output",
 }
 
 

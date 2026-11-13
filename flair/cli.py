@@ -234,6 +234,7 @@ class CLI:
         # modello (v. _deliver_notes).
         self._pending_notes: list[str] = []
         self._pending_forgets: list[str] = []
+        self._turn_rewrote = False            # compattazione o potatura nel turno in corso
         # "human" (REPL/default), "json" o "quiet": le ultime due sono per l'uso
         # non presidiato (-p) e silenziano l'output decorato su stdout.
         self.output_mode = "human"
@@ -539,6 +540,7 @@ class CLI:
             self.console.print(f"     [{'green' if ok else 'red'}]{_short(first, 100)}[/]", highlight=False)
 
     def _on_prune(self, count: int) -> None:
+        self._turn_rewrote = True
         if self.output_mode != "human":
             return
         self._newline_if_needed()
@@ -578,6 +580,7 @@ class CLI:
                                  title="[dim]reasoning[/dim]", border_style="dim", padding=(0, 1)))
 
     def _on_compact(self, before: int, after: int) -> None:
+        self._turn_rewrote = True
         if self.output_mode != "human":
             return
         self._newline_if_needed()
@@ -830,6 +833,7 @@ class CLI:
         # L'avviso sul contesto è UNA volta per turno: ripeterlo a ogni tool sarebbe
         # rumore, non informazione.
         self._ctx_warned = False
+        self._turn_rewrote = False
         human = self.output_mode == "human"
 
         if human:
@@ -895,6 +899,22 @@ class CLI:
         labels = {"max_steps": "max steps", "loop": "loop detected", "stopped": "stopped", "budget": "budget"}
         flag = f" | [yellow]{labels[reason]}[/yellow]" if reason in labels else ""
         self.console.print(f"[dim]  this turn · step {steps} · {self._cost_line(usage)}{flag}[/dim]")
+        for why in self._prefix_restarts():
+            self.console.print(f"[yellow]  cache     · the prompt was processed from scratch: {why}[/yellow]")
+
+    def _prefix_restarts(self) -> list[str]:
+        """Perché, in questo turno, una richiesta non ha potuto riusare la cache del
+        prefisso (v. llm.base.PrefixWatch) — letto e svuotato qui. In locale è la
+        spiegazione di un prefill che riparte da zero. Se il turno ha compattato o
+        potato, la riscrittura della storia è già stata annunciata e non si ripete."""
+        events = getattr(self.provider, "prefix_events", None)
+        if not events:
+            return []
+        seen = list(events)
+        events.clear()
+        if self._turn_rewrote:
+            seen = [w for w in seen if not w.startswith("the conversation changed")]
+        return seen
 
     def _print_session(self) -> None:
         self.console.print(f"[dim]  session   · {self._cost_line(self._session_usage())}[/dim]")

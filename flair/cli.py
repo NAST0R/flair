@@ -27,7 +27,7 @@ from rich.status import Status
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__
+from . import __version__, prompts
 from .agents import coding as coding_agent
 from .agents import general as general_agent
 from .checkpoints import Checkpoints
@@ -191,6 +191,7 @@ _COMMANDS: tuple[tuple[str, str, str, str], ...] = (
     ("model", "/model <name>", "switch the fast model at runtime", "_cmd_model"),
     ("think-model", "/think-model <name>", "switch the thinking model at runtime", "_cmd_think_model"),
     ("compact", "/compact", "compact the active agent's context now", "_cmd_compact"),
+    ("plan", "/plan [on|off]", "plan mode: the agent describes the changes without making them", "_cmd_plan"),
     ("context", "/context", "what is filling the context, by category", "_cmd_context"),
     ("last", "/last [n]", "show the agent's last reply in full (or the n-th last)", "_cmd_last"),
     ("rewind", "/rewind [n|files]", "undo the file edits of the last n turns (and the conversation)", "_cmd_rewind"),
@@ -210,6 +211,12 @@ _COMMANDS: tuple[tuple[str, str, str, str], ...] = (
 _QUIT_WORDS = ("exit", "quit", "q")
 # Una nota di /remember viaggia nel PROSSIMO messaggio dell'utente, come prefisso.
 _REMEMBER_PREFIX = "[The user asked you to remember this (it is now in the session memory): "
+# Cambio della modalità piano: annunciato al modello nel prossimo messaggio, così
+# non spreca un passo tentando un tool che verrebbe rifiutato.
+_PLAN_ON_NOTE = ("[Plan mode is now ON: do not edit files or run commands — they will be "
+                 "refused. Investigate with the read-only tools and answer with a precise "
+                 "plan of what you would change.]")
+_PLAN_OFF_NOTE = "[Plan mode is now OFF: you can make the changes and run commands again.]"
 # …e una rimozione con /memory forget, consegnata allo stesso modo.
 _FORGET_PREFIX = ("[The user removed this note from the session memory — disregard it, even "
                   "if it still appears in your instructions: ")
@@ -235,6 +242,11 @@ class CLI:
         self._pending_notes: list[str] = []
         self._pending_forgets: list[str] = []
         self._turn_rewrote = False            # compattazione o potatura nel turno in corso
+        # Modalità piano: lo stato vero, e quello che il modello sa (per annunciare
+        # solo i cambi che non conosce ancora — accenderla e spegnerla prima di un
+        # turno non deve produrre nessun messaggio).
+        self.plan_mode = False
+        self._plan_told = False
         # "human" (REPL/default), "json" o "quiet": le ultime due sono per l'uso
         # non presidiato (-p) e silenziano l'output decorato su stdout.
         self.output_mode = "human"
@@ -280,9 +292,7 @@ class CLI:
         # Checkpoint dei file per /rewind e /diff: uno per sessione, come i job.
         self.checkpoints = Checkpoints()
         for ag in self.agents.values():
-            ag.ctx.memory = self.memory
-            ag.ctx.jobs = self.jobs
-            ag.ctx.checkpoints = self.checkpoints
+            self._attach_session_state(ag)
         self._refresh_memory_prompts()
 
     def _shutdown_jobs(self) -> None:
@@ -321,6 +331,16 @@ class CLI:
         except OSError as exc:
             self.console.print(f"[yellow]⚠ could not change directory to {self.cfg.root}: {exc}[/yellow]")
 
+    def _attach_session_state(self, agent) -> None:
+        """Collega a un agente lo stato che appartiene alla SESSIONE e non a lui:
+        memoria, job in background, checkpoint, modalità piano. Un solo punto, usato
+        alla creazione e ogni volta che un agente viene ricostruito — aggiungere uno
+        stato nuovo e dimenticarlo in uno dei due posti è già successo tre volte."""
+        agent.ctx.memory = self.memory
+        agent.ctx.jobs = self.jobs
+        agent.ctx.checkpoints = self.checkpoints
+        agent.ctx.plan_mode = self.plan_mode
+
     def _apply_root(self, new_root: Path) -> None:
         """Cambia la root a runtime (comando /root): aggiorna cfg.root, allinea la
         directory di processo e ricostruisce il coding agent per ricaricare le
@@ -330,7 +350,12 @@ class CLI:
         self._chdir_root()
         self.agents["coding"] = coding_agent.build(self.cfg, self.provider, conversation=self.convo, **self._callbacks())
         self._base_prompts["coding"] = self.agents["coding"].system_prompt
-        self.agents["coding"].ctx.memory = self.memory
+        # L'agente ricostruito riceve TUTTO lo stato di sessione, non solo la memoria:
+        # prima perdeva il registro dei job, i checkpoint e la modalità piano — che
+        # restava accesa nel prompt ma non valeva più per lui.
+        self._attach_session_state(self.agents["coding"])
+        # Anche l'agente generico sa in che cartella si trova: va aggiornato.
+        self._base_prompts["general"] = prompts.load("general") + prompts.location(new_root)
         self._refresh_memory_prompts()
 
     def _switch_provider(self, target: str) -> bool:
@@ -438,6 +463,7 @@ class CLI:
             convo_state = best or {}
         self.convo.load(convo_state)
         self.checkpoints.clear()   # i checkpoint riguardano la conversazione di prima
+        self._plan_told = False
         self.last_agent = state.get("last_agent")
         self.session_name = name
         # Ripristina la memoria della sessione (sidecar assente/illeggibile → vuota:
@@ -809,6 +835,9 @@ class CLI:
         notes = [n for n in self._pending_notes if n in self.memory.notes]
         lines = ([f"{_FORGET_PREFIX}{n}]" for n in self._pending_forgets]
                  + [f"{_REMEMBER_PREFIX}{n}]" for n in notes])
+        if self.plan_mode != self._plan_told:
+            lines.insert(0, _PLAN_ON_NOTE if self.plan_mode else _PLAN_OFF_NOTE)
+            self._plan_told = self.plan_mode
         self._pending_notes.clear()
         self._pending_forgets.clear()
         if not lines:
@@ -899,22 +928,34 @@ class CLI:
         labels = {"max_steps": "max steps", "loop": "loop detected", "stopped": "stopped", "budget": "budget"}
         flag = f" | [yellow]{labels[reason]}[/yellow]" if reason in labels else ""
         self.console.print(f"[dim]  this turn · step {steps} · {self._cost_line(usage)}{flag}[/dim]")
-        for why in self._prefix_restarts():
-            self.console.print(f"[yellow]  cache     · the prompt was processed from scratch: {why}[/yellow]")
+        for line in self._reprocessing_lines():
+            self.console.print(f"[yellow]  cache     · {line}[/yellow]")
 
-    def _prefix_restarts(self) -> list[str]:
-        """Perché, in questo turno, una richiesta non ha potuto riusare la cache del
-        prefisso (v. llm.base.PrefixWatch) — letto e svuotato qui. In locale è la
-        spiegazione di un prefill che riparte da zero. Se il turno ha compattato o
-        potato, la riscrittura della storia è già stata annunciata e non si ripete."""
+    def _reprocessing_lines(self) -> list[str]:
+        """Le rielaborazioni del prompt MISURATE in questo turno (v.
+        OpenAICompatProvider._note_reprocessing), lette e svuotate qui: quante
+        richieste, quanti token rifatti, e — come indizio — cosa era cambiato dal lato
+        di flair. Se nulla era cambiato, è l'endpoint a non aver riusato la sua cache,
+        ed è l'informazione più utile: il prefill che riparte senza motivo apparente.
+        Dopo una compattazione o una potatura già annunciate, la riscrittura della
+        storia non si ripete."""
         events = getattr(self.provider, "prefix_events", None)
         if not events:
             return []
         seen = list(events)
         events.clear()
         if self._turn_rewrote:
-            seen = [w for w in seen if not w.startswith("the conversation changed")]
-        return seen
+            seen = [e for e in seen if not (e.get("reason") or "").startswith("the conversation changed")]
+        grouped: dict[str, list[dict]] = {}
+        for e in seen:
+            grouped.setdefault(e.get("reason") or "", []).append(e)
+        lines = []
+        for reason, group in grouped.items():
+            tokens = sum(e["reprocessed"] for e in group)
+            times = "1 request" if len(group) == 1 else f"{len(group)} requests"
+            why = reason or ("nothing changed on flair's side: the endpoint did not reuse its cache")
+            lines.append(f"{_kfmt(tokens)} prompt tokens were processed again in {times} ({why})")
+        return lines
 
     def _print_session(self) -> None:
         self.console.print(f"[dim]  session   · {self._cost_line(self._session_usage())}[/dim]")
@@ -1008,6 +1049,7 @@ class CLI:
     def _cmd_reset(self, arg: str) -> None:
         self.convo.reset()
         self.checkpoints.clear()
+        self._plan_told = False        # conversazione nuova: se la modalità è accesa va ridetta
         self.last_agent = None
         self.console.print("[yellow]conversation cleared.[/yellow]\n")
 
@@ -1169,6 +1211,41 @@ class CLI:
         body = "\n".join(f"  {_job_line(j)}" for j in rows)
         running = sum(1 for j in rows if j.running)
         self.console.print(f"[dim]{len(rows)} job(s), {running} running:[/dim]\n{body}\n")
+
+    def _cmd_plan(self, arg: str) -> None:
+        """Modalità piano: i tool distruttivi (modifiche, comandi) non vengono
+        eseguiti e l'agente risponde con un piano. Né l'elenco dei tool né il system
+        prompt cambiano — il blocco avviene al momento dell'esecuzione — quindi il
+        prefisso in cache resta valido. Il modello lo viene a sapere dal prossimo
+        messaggio, così non spreca un passo tentando un tool che verrebbe rifiutato."""
+        sel = arg.strip().lower()
+        if sel not in ("", "on", "off"):
+            self.console.print("[dim]usage: /plan  ·  /plan on  ·  /plan off[/dim]\n")
+            return
+        target = (not self.plan_mode) if sel == "" else sel == "on"
+        if target == self.plan_mode:
+            self.console.print(f"[dim]plan mode is already {'on' if target else 'off'}.[/dim]\n")
+            return
+        self._set_plan_mode(target)
+        if target:
+            self.console.print("[magenta]plan mode ON[/magenta] [dim]— the agent can read and search, "
+                               "but edits and commands are refused until /plan off.[/dim]\n")
+        else:
+            self.console.print("[magenta]plan mode OFF[/magenta] [dim]— the agent can make changes "
+                               "again.[/dim]\n")
+
+    def _set_plan_mode(self, on: bool) -> None:
+        self.plan_mode = on
+        for ag in self.agents.values():
+            ag.ctx.plan_mode = on
+
+    def _prompt_markup(self) -> str:
+        """Il prompt del REPL: contatore del contesto, e il segnale della modalità
+        piano finché è attiva — dimenticarla accesa è l'errore più facile da fare."""
+        badge = self._ctx_badge()
+        head = f"[dim]{badge}[/dim] " if badge else ""
+        plan = "[magenta]plan[/magenta] " if self.plan_mode else ""
+        return f"{head}{plan}[bold green]▶[/bold green] "
 
     def _cmd_last(self, arg: str) -> None:
         """Mostra per intero una risposta passata dell'agente. Il recap alla ripresa
@@ -1402,9 +1479,7 @@ class CLI:
 
         while True:
             try:
-                badge = self._ctx_badge()
-                head = f"[dim]{badge}[/dim] " if badge else ""
-                line = self.console.input(f"{head}[bold green]▶[/bold green] ").strip()
+                line = self.console.input(self._prompt_markup()).strip()
             except (EOFError, KeyboardInterrupt):
                 self.console.print("\n[dim]bye![/dim]")
                 self._shutdown_jobs()

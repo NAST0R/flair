@@ -83,6 +83,11 @@ _ATTACHED_IMAGES_PREFIX = prune.ATTACHED_IMAGES_PREFIX  # unica fonte: la potatu
 _IMAGE_REJECTED_NOTE = "[image removed: the endpoint rejected it]"
 # Messaggio che l'umano inserisce a metà turno (Ctrl-C → "message"): entra come
 # messaggio utente, quindi append-only — nessuna rottura del prefisso in cache.
+# Risultato di un tool distruttivo chiesto in modalità piano (/plan).
+_PLAN_MODE_REFUSAL = (
+    "⚠️ Plan mode is on: nothing was changed or run. Describe precisely what you would "
+    "do — which files, which edits, which commands, in order — and stop there. The user "
+    "turns plan mode off with /plan once the plan is approved.")
 _INTERJECT_PREFIX = "[The user interrupted you to say: "
 # Contatore del contesto mostrato AL MODELLO (opt-in, FLAIR_CTX_TELL_MODEL).
 _CTX_NOTE = "[context: {used} of {limit} used before automatic compaction]"
@@ -1107,6 +1112,12 @@ class Agent:
             sig = self._sig(name, args)
             recent[sig] = recent.get(sig, 0) + 1
 
+        if t.destructive and getattr(self.ctx, "plan_mode", False):
+            # Prima del gate e a prescindere da FLAIR_AUTO_APPROVE: in modalità piano
+            # non si chiede nemmeno conferma, perché non si esegue nulla.
+            if self.on_result:
+                self.on_result(name, _PLAN_MODE_REFUSAL, False)
+            return _PLAN_MODE_REFUSAL, False
         approval = Approval(allowed=True)
         if t.destructive and not self.cfg.auto_approve and self.approve:
             approval = _as_approval(self.approve(name, args))

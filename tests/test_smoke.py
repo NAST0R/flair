@@ -2899,6 +2899,8 @@ def test_english_surface():
     # suffisso di explore). Si asseriscono le costanti/funzioni che li generano
     # e un output prodotto davvero, così la classe di bug resta chiusa.
     from flair.cli import _FORGET_PREFIX as _FORGET_PREFIX_CLI
+    from flair.cli import _PLAN_OFF_NOTE as _PLAN_OFF_NOTE_CLI
+    from flair.cli import _PLAN_ON_NOTE as _PLAN_ON_NOTE_CLI
     from flair.cli import _REMEMBER_PREFIX as _REMEMBER_PREFIX_CLI
     from flair.core.agent import (
         _ATTACHED_IMAGES_PREFIX,
@@ -2907,11 +2909,13 @@ def test_english_surface():
         _CTX_NOTE_COMPACTED,
         _CTX_NOTE_WARN,
         _IMAGE_REJECTED_NOTE,
+        _PLAN_MODE_REFUSAL,
         _SUMMARIZE_ON_PREFIX,
         _SUMMARIZE_PREAMBLE,
         _SUMMARY_HEADER,
     )
     from flair.core.prune import STUB
+    from flair.prompts import _LOCATION as _LOCATION_BLOCK
     from flair.tools.subagent import _footer
     runtime = {
         "header compaction": _SUMMARY_HEADER,
@@ -2923,6 +2927,10 @@ def test_english_surface():
         "annuncio di compattazione al modello": _CTX_NOTE_COMPACTED,
         "nota di /remember al modello": _REMEMBER_PREFIX_CLI,
         "rimozione di /memory forget al modello": _FORGET_PREFIX_CLI,
+        "modalità piano accesa (al modello)": _PLAN_ON_NOTE_CLI,
+        "modalità piano spenta (al modello)": _PLAN_OFF_NOTE_CLI,
+        "rifiuto in modalità piano": _PLAN_MODE_REFUSAL,
+        "blocco «dove sei» nel system prompt": _LOCATION_BLOCK,
         "avviso contesto al modello": _CTX_NOTE_WARN,
         "nota immagine rigettata": _IMAGE_REJECTED_NOTE,
         "stub prune": STUB,
@@ -5759,11 +5767,45 @@ def test_readme_in_sync():
     # una tabella finita su un'unica riga (con «\n» letterali al posto degli a capo)
     # conteneva ancora ogni comando, e la versione precedente di questa guardia la
     # lasciava passare.
+    def cell(text: str) -> str:
+        # In una tabella Markdown la barra verticale separa le celle ANCHE dentro i
+        # backtick: va protetta. Non farlo spezzava in due `/rewind [n|files]` e
+        # `/memory [clear|forget <n>]` e ne faceva sparire la descrizione.
+        return text.replace("|", "\\|")
+
     rows = [ln for ln in table.splitlines() if ln.startswith("| `")]
     missing_cmds = [disp for _n, disp, _h, _m in _COMMANDS
-                    if not any(r.startswith(f"| `{disp}` |") for r in rows)]
+                    if not any(r.startswith(f"| `{cell(disp)}` |") for r in rows)]
     check("README: ogni comando del REPL ha la sua riga nella tabella",
           missing_cmds == [], str(missing_cmds))
+
+    # Il controllo che mancava: il RENDERING vero. Cercare il testo nella riga
+    # sorgente non basta — una riga con una barra non protetta contiene comunque il
+    # comando, ma viene mostrata spezzata. Qui un parser Markdown costruisce la
+    # tabella e ogni riga deve avere due celle, con il comando leggibile per intero.
+    import html as _html
+
+    from markdown_it import MarkdownIt as _MarkdownIt
+    rendered_html = _MarkdownIt("commonmark").enable("table").render(table)
+    rendered = [_re.findall(r"<td>(.*?)</td>", r, flags=_re.S)
+                for r in _re.findall(r"<tr>(.*?)</tr>", rendered_html, flags=_re.S)]
+    rendered = [r for r in rendered if r]
+    broken = [[_re.sub(r"<.*?>", "", c)[:30] for c in r] for r in rendered if len(r) != 2]
+    check("README: ogni riga della tabella ha esattamente due celle (rendering reale)",
+          broken == [] and len(rendered) == len(_COMMANDS) + 1,
+          f"{len(rendered)} righe, rotte: {broken}")
+    def text_of(cell_html: str) -> str:
+        return _html.unescape(_re.sub(r"<.*?>", "", cell_html)).strip()
+
+    shown = {text_of(r[0]): text_of(r[1]) for r in rendered if len(r) == 2}
+    unreadable = [d for _n, d, _h, _m in _COMMANDS if d not in shown]
+    check("README: ogni comando si legge per intero nella sua cella",
+          unreadable == [], str(unreadable))
+    # Anche la DESCRIZIONE: una barra non protetta lì lascia due celle (quelle in
+    # eccesso vengono scartate), ma tronca il testo — «(deepseek» senza «openai)».
+    cut = [(d, shown.get(d)) for _n, d, h, _m in _COMMANDS if shown.get(d) != h]
+    check("README: ogni descrizione arriva intera, non troncata da una barra",
+          cut == [], str(cut[:2]))
     check("README: la tabella non contiene a capo letterali", "\\n|" not in table)
     check("README: la tabella cita anche le parole di uscita",
           "`exit`" in table and "quit" in table, table[-120:])
@@ -5823,6 +5865,219 @@ qwU9H2ukf6FGEe08wTTRxPumxPMnXBqURvEOS0vZEouFH7CtbVh/gyn4ugB9GCHu
 g3zx7oBE43tvQV+98IKccBPM3ohgQcpWYC8noklkjUcDHAdC58s7YWKSLygVYh4E
 mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
+
+
+def test_working_directory_awareness():
+    """Gli agenti sanno IN CHE CARTELLA lavorano. Difetto dal campo: «in questa cartella
+    trovi un manuale» non aveva alcun referente — l'agente generico non riceveva il
+    percorso da nessuna parte, il suo `list_directory` dichiarava solo percorsi
+    assoluti con default la home, e cercava per tutto il computer un file che aveva
+    sotto mano. I percorsi relativi funzionavano già: non glielo diceva nessuno."""
+    import io as _io
+    import os as _os
+    import tempfile as _tf
+
+    from rich.console import Console as _Console
+
+    from flair import prompts as _prompts
+    from flair.agents import explorer as _explorer
+    from flair.cli import CLI
+    from flair.tools import system as _st
+
+    here = Path(_tf.mkdtemp(prefix="flair_here_")).resolve()
+    other = Path(_tf.mkdtemp(prefix="flair_other_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        (here / "manuale.txt").write_text("Capitolo 1: installazione\n", encoding="utf-8")
+        cfg = cfg_for(here)
+
+        # ── Il system prompt dice dove si trova l'agente ─────────────────────
+        for name, mod in (("coding", coding_agent), ("general", general_agent), ("explorer", _explorer)):
+            prompt = mod.build(cfg, None).system_prompt
+            check(f"cartella: l'agente {name} conosce la cartella di lavoro",
+                  f"Working directory: `{here}`" in prompt, prompt[-200:])
+            check(f"cartella: l'agente {name} sa cosa vuol dire «questa cartella»",
+                  '"this folder"' in prompt and "look in it first" in prompt)
+        check("cartella: il percorso è assoluto anche se la root è relativa",
+              str(Path(".").resolve()) in _prompts.location(Path(".")))
+
+        # ── I tool del generico dichiarano i percorsi relativi ───────────────
+        schemas = {t["function"]["name"]: t["function"] for t in general_agent.build(cfg, None).toolset.schemas()}
+        for tool_name in ("list_directory", "read_file"):
+            desc = schemas[tool_name]["parameters"]["properties"]["path"]["description"]
+            check(f"cartella: {tool_name} dichiara i percorsi relativi alla cartella di lavoro",
+                  "relative to the working directory" in desc, desc)
+
+        # ── Lo scenario: il manuale si trova al primo colpo, da «.» ──────────
+        cli = CLI(cfg)                       # il CLI entra nella root, come a runtime
+        cli.console = _Console(file=_io.StringIO(), width=200)
+        ctx = cli.agents["general"].ctx
+        listed = _st.list_directory(ctx, path=".")
+        check("cartella: list_directory(\".\") mostra la cartella di lavoro",
+              "manuale.txt" in listed, listed[:120])
+        check("cartella: read_file con un nome relativo legge da lì",
+              "Capitolo 1" in _st.read_file(ctx, path="manuale.txt"))
+
+        # ── /root: il percorso segue la nuova cartella, in ENTRAMBI gli agenti ─
+        cli._dispatch("/plan on")
+        cli._apply_root(other)
+        for key in ("coding", "general"):
+            prompt = cli.agents[key].system_prompt
+            check(f"cartella: dopo /root l'agente {key} vede la cartella NUOVA",
+                  f"Working directory: `{other}`" in prompt and str(here) not in prompt, prompt[-160:])
+
+        # ── /root non deve far perdere lo stato di sessione all'agente ricostruito ─
+        # Difetto reale: veniva riattaccata la sola memoria. L'agente coding perdeva
+        # job e checkpoint, e la modalità piano restava accesa nel prompt ma non
+        # valeva più per lui — avrebbe eseguito modifiche credute bloccate.
+        rebuilt = cli.agents["coding"].ctx
+        check("root: l'agente ricostruito conserva la memoria", rebuilt.memory is cli.memory)
+        check("root: conserva il registro dei job in background", rebuilt.jobs is cli.jobs)
+        check("root: conserva i checkpoint di /rewind", rebuilt.checkpoints is cli.checkpoints)
+        check("root: la modalità piano resta ATTIVA anche per lui",
+              rebuilt.plan_mode is True and cli.plan_mode is True)
+        (other / "x.py").write_text("x = 1\n", encoding="utf-8")
+        prov = FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="x.py", content="x = 2\n")]),
+                             LLMResponse(content="piano")])
+        for a in cli.agents.values():
+            a.provider = prov
+        cli.provider = prov
+        cli.run_task("modifica x.py", agent_key="coding")
+        check("root: dopo /root, in modalità piano, NULLA viene scritto",
+              (other / "x.py").read_text(encoding="utf-8") == "x = 1\n")
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(here, ignore_errors=True)
+        shutil.rmtree(other, ignore_errors=True)
+
+
+def test_plan_mode():
+    """Modalità piano (/plan): i tool distruttivi non vengono eseguiti e l'agente
+    risponde con un piano. Il vincolo che decide il disegno è la cache: né l'elenco
+    dei tool né il system prompt cambiano — il blocco avviene all'esecuzione — e il
+    modello lo viene a sapere dal messaggio successivo dell'utente."""
+    import io as _io
+    import os as _os
+    import tempfile as _tf
+
+    from rich.console import Console as _Console
+
+    from flair.cli import _PLAN_OFF_NOTE, _PLAN_ON_NOTE, CLI
+    from flair.core.agent import _PLAN_MODE_REFUSAL
+
+    root = Path(_tf.mkdtemp(prefix="flair_plan_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        # ── A livello di agente: nulla viene eseguito, nemmeno chiesto ────────
+        for auto in (False, True):
+            cfg = cfg_for(root)
+            cfg.auto_approve = auto
+            asked: list[str] = []
+            results: list[tuple] = []
+            prov = FakeProvider([
+                LLMResponse(tool_calls=[tc("edit_file", path="a.py", old_string="x = 1", new_string="x = 2"),
+                                        tc("write_file", path="new.py", content="1"),
+                                        tc("run_command", command="echo fatto > out.txt")]),
+                LLMResponse(tool_calls=[tc("read_file", path="a.py")]),
+                LLMResponse(content="ecco il piano"),
+            ])
+            ag = coding_agent.build(
+                cfg, prov,
+                approve=lambda n, a, asked=asked: (asked.append(n), True)[1],
+                on_result=lambda n, o, ok, results=results: results.append((n, ok)))
+            ag.ctx.plan_mode = True
+            res = ag.run("sistema il file")
+            label = "auto-approve" if auto else "con conferma"
+            check(f"piano ({label}): nessun file modificato o creato",
+                  (root / "a.py").read_text(encoding="utf-8") == "x = 1\n"
+                  and not (root / "new.py").exists() and not (root / "out.txt").exists())
+            check(f"piano ({label}): la conferma non viene nemmeno chiesta", asked == [], str(asked))
+            refusals = [m["content"] for m in ag.convo.messages
+                        if m.get("role") == "tool" and m["content"].startswith(_PLAN_MODE_REFUSAL)]
+            check(f"piano ({label}): i tre tool distruttivi ricevono il rifiuto motivato",
+                  len(refusals) == 3, str(len(refusals)))
+            check(f"piano ({label}): i tool di sola lettura funzionano",
+                  any(m.get("role") == "tool" and "x = 1" in m["content"] for m in ag.convo.messages))
+            check(f"piano ({label}): il turno si conclude col piano",
+                  res.stopped_reason == "done" and res.content == "ecco il piano")
+            check(f"piano ({label}): i rifiuti sono segnalati come non riusciti",
+                  [ok for n, ok in results if n != "read_file"] == [False, False, False], str(results))
+
+        # ── CACHE: tool e system prompt identici a modalità accesa o spenta ───
+        cfg = cfg_for(root)
+        plain = coding_agent.build(cfg, FakeProvider([]))
+        planning = coding_agent.build(cfg, FakeProvider([]))
+        planning.ctx.plan_mode = True
+        check("piano: l'elenco dei tool NON cambia (prefisso in cache intatto)",
+              plain.toolset.schemas() == planning.toolset.schemas())
+        check("piano: il system prompt NON cambia", plain.system_prompt == planning.system_prompt)
+
+        # ── Dal REPL ─────────────────────────────────────────────────────────
+        cli = CLI(cfg_for(root))
+        cli.console = _Console(file=_io.StringIO(), width=200)
+
+        def out() -> str:
+            text = cli.console.file.getvalue()
+            cli.console.file.truncate(0)
+            cli.console.file.seek(0)
+            return " ".join(text.split())
+
+        check("piano: di default è spenta", cli.plan_mode is False and "plan" not in cli._prompt_markup())
+        cli._dispatch("/plan")
+        check("piano: /plan la accende e lo dice", cli.plan_mode and "plan mode ON" in out())
+        check("piano: vale per ENTRAMBI gli agenti",
+              all(a.ctx.plan_mode for a in cli.agents.values()))
+        check("piano: il prompt lo ricorda finché è accesa", "plan" in cli._prompt_markup())
+        cli._dispatch("/plan on")
+        check("piano: accenderla due volte non cambia nulla", "already on" in out() and cli.plan_mode)
+
+        prov = FakeProvider([LLMResponse(content="piano"), LLMResponse(content="ok"),
+                             LLMResponse(content="fatto")])
+        for a in cli.agents.values():
+            a.provider = prov
+        cli.provider = prov
+        cli.run_task("come sistemeresti a.py?", agent_key="coding")
+        first = [dict(m) for m in prov.seen[0]]
+        first_user = [m for m in first if m["role"] == "user"][-1]["content"]
+        check("piano: il modello lo sa dal messaggio, PRIMA di tentare un tool",
+              first_user.startswith(_PLAN_ON_NOTE) and first_user.endswith("come sistemeresti a.py?"),
+              first_user[:90])
+        cli.run_task("e i test?", agent_key="coding")
+        second_user = [m for m in prov.seen[1] if m["role"] == "user"][-1]["content"]
+        check("piano: l'annuncio arriva UNA volta", _PLAN_ON_NOTE not in second_user)
+        check("piano: la richiesta successiva estende la precedente (cache)",
+              prov.seen[1][:len(first)] == first)
+
+        cli._dispatch("/plan off")
+        check("piano: /plan off la spegne", not cli.plan_mode and "plan mode OFF" in out()
+              and not any(a.ctx.plan_mode for a in cli.agents.values()))
+        cli.run_task("procedi", agent_key="coding")
+        third_user = [m for m in prov.seen[2] if m["role"] == "user"][-1]["content"]
+        check("piano: lo spegnimento viene annunciato al modello",
+              third_user.startswith(_PLAN_OFF_NOTE), third_user[:80])
+        check("piano: e la cache continua a reggere", prov.seen[2][:len(prov.seen[1])] == prov.seen[1])
+
+        # Accesa e spenta prima di un turno: il modello non ha nulla da sapere.
+        cli._dispatch("/plan on")
+        cli._dispatch("/plan off")
+        out()
+        check("piano: accesa e spenta senza turni in mezzo → nessun annuncio",
+              cli._deliver_notes("task") == "task")
+
+        # /reset: conversazione nuova, se è accesa va ridetta.
+        cli._dispatch("/plan on")
+        cli._deliver_notes("x")
+        cli._dispatch("/reset")
+        out()
+        check("piano: dopo /reset, se è ancora accesa, viene riannunciata",
+              cli._deliver_notes("task").startswith(_PLAN_ON_NOTE))
+        cli._dispatch("/plan forse")
+        check("piano: argomento non valido → uso", "usage: /plan" in out())
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_prefix_watch_slots_and_saved_output():
@@ -5973,17 +6228,75 @@ def test_prefix_watch_slots_and_saved_output():
     check("corsie: la conversazione torna sul suo slot", slot_of_last_request() == 0)
     local.prefix_events.clear()
 
-    cfg2 = cfg_for(Path("."))
-    cfg2.provider = "local"
-    single = LocalProvider(cfg2)
-    single._client = _NS(chat=_NS(completions=_Recorder()))
-    single.complete([sysm, u1], tools=tools)
-    with side_requests(single):
-        single.complete([{"role": "system", "content": "router"}, u1])
-    single.complete([sysm, u1, a1, u2], tools=tools)
-    check("slot: senza pinning, la laterale nel mezzo viene segnalata UNA volta",
-          len(single.prefix_events) == 1 and "side request" in single.prefix_events[0],
-          str(single.prefix_events))
+    # ── La riga «cache» nasce dalla MISURA del server, non dalla deduzione ────
+    # Regressione dal campo: la versione precedente annunciava «processed from
+    # scratch» perché la richiesta non estendeva la precedente, in un turno in cui
+    # il server dichiarava il 97% di cache. Flair non può sapere cosa il server
+    # abbia riusato; il server sì, e lo dichiara nei token in cache.
+    def reply(prompt: int, cached: int):
+        r = _fake_response()
+        r.usage = _NS(prompt_tokens=prompt, completion_tokens=5, total_tokens=prompt + 5,
+                      prompt_cache_hit_tokens=cached, prompt_cache_miss_tokens=prompt - cached,
+                      completion_tokens_details=None)
+        return r
+
+    def measured(replies: list, requests: list) -> list[dict]:
+        c = cfg_for(Path("."))
+        c.provider = "local"
+        prov = LocalProvider(c)
+        prov._client = _NS(chat=_NS(completions=_Recorder(replies)))
+        for lane, msgs in requests:
+            if lane == "side":
+                with side_requests(prov):
+                    prov.complete(msgs)
+            else:
+                prov.complete(msgs, tools=tools)
+        return prov.prefix_events
+
+    step1, step2, step3 = [sysm, u1], [sysm, u1, a1, u2], [sysm, u1, a1, u2, a1, u2]
+    other_agent = [{"role": "system", "content": "you are the GENERAL agent"}, u1, a1, u2, a1, u2]
+
+    # Il caso di ieri: la richiesta NON estende la precedente (altro agente), ma il
+    # server ha riusato quasi tutto → nessun allarme.
+    ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(80_000, 77_600)],
+                  [("main", step1), ("main", step2), ("main", other_agent)])
+    check("misura: richiesta «diversa» ma cache al 97% → NESSUN allarme", ev == [], str(ev))
+
+    # Rielaborazione vera, con una causa dal lato di flair: misura + indizio.
+    ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(80_000, 2_000)],
+                  [("main", step1), ("main", step2), ("main", other_agent)])
+    check("misura: rielaborazione reale → evento con i token rifatti",
+          len(ev) == 1 and ev[0]["reprocessed"] == 78_000 and ev[0]["prompt"] == 80_000, str(ev))
+    check("misura: e l'indizio su cosa era cambiato", "system prompt" in (ev[0]["reason"] or ""), str(ev))
+
+    # Rielaborazione vera SENZA che flair abbia cambiato nulla: è il server.
+    ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(80_000, 1_000)],
+                  [("main", step1), ("main", step2), ("main", step3)])
+    check("misura: nulla cambiato da flair ma cache persa → evento senza motivo (è l'endpoint)",
+          len(ev) == 1 and ev[0]["reason"] is None and ev[0]["reprocessed"] == 79_000, str(ev))
+
+    # Richiesta laterale nel mezzo su slot singolo: segnalata solo se la misura lo conferma.
+    side_msgs = [{"role": "system", "content": "router"}, u1]
+    ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(500, 0), reply(80_000, 1_000)],
+                  [("main", step1), ("main", step2), ("side", side_msgs), ("main", step3)])
+    check("misura: sfratto da richiesta laterale confermato dai numeri",
+          len(ev) == 1 and "side request" in (ev[0]["reason"] or ""), str(ev))
+    ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(500, 0), reply(80_000, 78_500)],
+                  [("main", step1), ("main", step2), ("side", side_msgs), ("main", step3)])
+    check("misura: laterale nel mezzo ma cache recuperata (es. --cache-ram) → nessun allarme",
+          ev == [], str(ev))
+
+    # Cautele contro i falsi allarmi.
+    ev = measured([reply(40_000, 0), reply(60_000, 0), reply(80_000, 0)],
+                  [("main", step1), ("main", step2), ("main", step3)])
+    check("misura: endpoint che non dichiara MAI la cache → nessun allarme", ev == [], str(ev))
+    ev = measured([reply(90_000, 0)], [("main", step1)])
+    check("misura: la prima richiesta non conta (nulla da riusare)", ev == [], str(ev))
+    ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(62_000, 58_500)],
+                  [("main", step1), ("main", step2), ("main", step3)])
+    check("misura: i messaggi appena aggiunti (pochi token) non sono una rielaborazione",
+          ev == [], str(ev))
+
     ds = DeepSeekProvider(cfg_for(Path(".")))
     ds_rec = _Recorder()
     ds._client = _NS(chat=_NS(completions=ds_rec))
@@ -6008,15 +6321,28 @@ def test_prefix_watch_slots_and_saved_output():
             return " ".join(text.split())
 
         cli.provider = FakeProvider([])
-        cli.provider.prefix_events = ["the system prompt changed (another agent, or the memory was refreshed)"]
+        cli.provider.prefix_events = [
+            {"reprocessed": 78_000, "prompt": 80_000,
+             "reason": "the system prompt changed (another agent, or the memory was refreshed)"},
+            {"reprocessed": 40_000, "prompt": 82_000,
+             "reason": "the system prompt changed (another agent, or the memory was refreshed)"},
+            {"reprocessed": 79_000, "prompt": 80_000, "reason": None}]
         cli._print_turn(Usage(), 1, "done")
         shown = out()
-        check("cli: a fine turno dice che il prompt è ripartito e perché",
-              "cache · the prompt was processed from scratch: the system prompt changed" in shown, shown)
+        check("cli: a fine turno riporta i token MISURATI, raggruppati per causa",
+              "cache · 118k prompt tokens were processed again in 2 requests (the system prompt changed"
+              in shown, shown)
+        check("cli: senza causa dal lato di flair dice che è l'endpoint",
+              "79k prompt tokens were processed again in 1 request (nothing changed on flair's side"
+              in shown, shown)
+        check("cli: la vecchia affermazione non dimostrabile è sparita",
+              "from scratch" not in shown)
         check("cli: gli eventi vengono consumati", cli.provider.prefix_events == [])
         cli._print_turn(Usage(), 1, "done")
         check("cli: senza eventi nessuna riga", "cache ·" not in out())
-        cli.provider.prefix_events = ["the conversation changed at message 1 of 9 (compaction, pruning or /rewind)"]
+        cli.provider.prefix_events = [
+            {"reprocessed": 9_000, "prompt": 10_000,
+             "reason": "the conversation changed at message 1 of 9 (compaction, pruning or /rewind)"}]
         cli._turn_rewrote = True
         cli._print_turn(Usage(), 1, "done")
         check("cli: dopo una compattazione già annunciata non lo ripete", "cache ·" not in out())
@@ -7407,6 +7733,8 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_working_directory_awareness()
+    test_plan_mode()
     test_prefix_watch_slots_and_saved_output()
     test_compaction_notice_and_last()
     test_process_runner_and_trust()

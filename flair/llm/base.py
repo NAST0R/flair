@@ -307,6 +307,13 @@ def _trust_context(bundle: str) -> ssl.SSLContext:
     return ctx
 
 
+# Una richiesta conta come «rielaborata» se i token NON riusati dalla cache sono
+# almeno questa quota del prompt E almeno questo numero assoluto: sotto, è il
+# normale costo dei messaggi appena aggiunti.
+_REPROCESS_MIN_SHARE = 0.5
+_REPROCESS_MIN_TOKENS = 5_000
+
+
 def _fingerprint(obj) -> str:
     return hashlib.sha1(json.dumps(obj, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
@@ -329,6 +336,7 @@ class PrefixWatch:
     def __init__(self) -> None:
         self._main: dict[str, tuple[str, list[str]]] = {}   # modello → (tool, messaggi)
         self._last_lane = "main"
+        self.had_previous = False     # l'ultima richiesta osservata aveva un precedente?
 
     def observe(self, lane: str, model: str, messages: list[dict], tools,
                 isolated: bool) -> str | None:
@@ -339,6 +347,7 @@ class PrefixWatch:
         fps = [_fingerprint(m) for m in messages]
         before = self._main.get(model)
         self._main[model] = (tools_fp, fps)
+        self.had_previous = before is not None
         if before is None:
             return None
         if previous_lane != "main" and not isolated:
@@ -394,7 +403,8 @@ class OpenAICompatProvider(LLMProvider):
         self._side_depth = 0
         self._lane_lock = threading.Lock()
         self._prefix_watch = PrefixWatch()
-        self.prefix_events: list[str] = []
+        self._cache_reported: set[str] = set()   # modelli per cui l'endpoint dichiara la cache
+        self.prefix_events: list[dict] = []
 
     def is_reasoning_model(self, model: str) -> bool:
         return bool(self.reasoning_regex and self.reasoning_regex.search(model))
@@ -486,15 +496,15 @@ class OpenAICompatProvider(LLMProvider):
         params = self._build_params(messages, tools, think, max_tokens, tool_choice)
         lane = self.lane
         self._apply_lane(params, lane)
-        restart = self._prefix_watch.observe(lane, params["model"], messages, tools,
-                                             self._lanes_isolated())
-        if restart and restart not in self.prefix_events:
-            self.prefix_events.append(restart)
+        hint = self._prefix_watch.observe(lane, params["model"], messages, tools,
+                                          self._lanes_isolated())
+        watched = lane == "main" and self._prefix_watch.had_previous
 
         if stream and on_delta is not None:
             try:
                 resp = self._complete_stream(params, on_delta, on_reasoning, on_reasoning_delta)
                 resp.usage.cost_usd = self._request_cost(resp.usage, params["model"])
+                self._note_reprocessing(params["model"], resp.usage, hint, watched)
                 return resp
             except _StreamInterrupted as si:
                 if si.emitted:
@@ -511,7 +521,32 @@ class OpenAICompatProvider(LLMProvider):
         if stream and on_reasoning is not None and resp.reasoning:
             on_reasoning(resp.reasoning)
         resp.usage.cost_usd = self._request_cost(resp.usage, params["model"])
+        self._note_reprocessing(params["model"], resp.usage, hint, watched)
         return resp
+
+    def _note_reprocessing(self, model: str, usage: Usage, hint: str | None, watched: bool) -> None:
+        """Registra una rielaborazione del prompt SOLO quando è misurata: l'endpoint
+        dichiara quanti token del prompt ha riusato dalla cache, e qui si guarda quel
+        numero. Il motivo dedotto dalla sentinella (`hint`) accompagna la misura come
+        indizio, non la sostituisce.
+
+        La versione precedente annunciava «processed from scratch» basandosi sulla
+        sola deduzione — la richiesta non estendeva la precedente — e sul campo è
+        risultata falsa: due annunci in un turno in cui il server dichiarava il 97%
+        di cache. Flair non può sapere cosa il server abbia riusato; il server sì.
+
+        Due cautele contro i falsi allarmi: la misura si crede solo DOPO che
+        l'endpoint ha dichiarato almeno una volta dei token in cache per quel modello
+        (chi non li dichiara risulterebbe sempre «tutto da rielaborare»), e la prima
+        richiesta di una conversazione non conta (non c'è nulla da riusare)."""
+        if usage.cache_hit_tokens > 0:
+            self._cache_reported.add(model)
+        if not watched or model not in self._cache_reported:
+            return
+        prompt, missed = usage.prompt_tokens, usage.cache_miss_tokens
+        if missed < _REPROCESS_MIN_TOKENS or missed < prompt * _REPROCESS_MIN_SHARE:
+            return
+        self.prefix_events.append({"reprocessed": missed, "prompt": prompt, "reason": hint})
 
     def _request_cost(self, usage: Usage, model: str) -> float:
         """Costo della SINGOLA richiesta, coi prezzi del modello che l'ha servita

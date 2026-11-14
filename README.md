@@ -176,19 +176,20 @@ REPL commands:
 | `/think <task>` | first step with the thinking model |
 | `/agent` | show the current (sticky) agent |
 | `/tools` | list the active agent's tools |
-| `/provider [name]` | show or switch provider (deepseek|openai) |
+| `/provider [name]` | show or switch provider (deepseek\|openai) |
 | `/model <name>` | switch the fast model at runtime |
 | `/think-model <name>` | switch the thinking model at runtime |
 | `/compact` | compact the active agent's context now |
+| `/plan [on\|off]` | plan mode: the agent describes the changes without making them |
 | `/context` | what is filling the context, by category |
 | `/last [n]` | show the agent's last reply in full (or the n-th last) |
-| `/rewind [n|files]` | undo the file edits of the last n turns (and the conversation) |
+| `/rewind [n\|files]` | undo the file edits of the last n turns (and the conversation) |
 | `/diff` | everything flair changed on disk in this session |
 | `/cost` | token/cost summary for the session |
 | `/save [name]` | save the session (default: current name) |
 | `/load <name>` | resume a saved session |
 | `/sessions` | list saved sessions |
-| `/memory [clear|forget <n>]` | show the session memory, clear it, or forget one note |
+| `/memory [clear\|forget <n>]` | show the session memory, clear it, or forget one note |
 | `/remember <note>` | jot a durable note into session memory yourself |
 | `/reset` | reset the shared conversation |
 | `/root <path>` | change the working folder (coding + general; reloads instructions) |
@@ -296,7 +297,11 @@ For unattended runs prefer **stateless** invocations (no `--session`): two sched
 
 **Forget one note, not all of them.** `/memory forget 3` (the number shown by `/memory`) or `/memory forget staging` (a fragment matching a single note) removes one note; an ambiguous fragment is refused with the candidates listed, never resolved by guessing. The agent can do the same with the `forget` tool when a note turns out to be obsolete or wrong — by text only, because the notes in its instructions are not numbered and, after a removal mid-session, no longer match the real list. As with `/remember`, the system prompt is never rewritten mid-session (the **prefix cache is untouched**): the removal reaches the model in your next message or in the tool result, telling it to disregard the note until the next session boundary refreshes its instructions.
 
-**Why did the prompt start over?** Every request should extend the previous one, so the endpoint only processes what is new. When one does not, Flair says so after the turn — `cache · the prompt was processed from scratch: …` — with the reason: the system prompt changed (another agent took the turn, or the memory was refreshed), the tool list changed, the conversation was rewritten (compaction, pruning, `/rewind`), or a *side request* ran in between. On a local model this is the difference between an immediate answer and minutes of prompt processing, and knowing which of the four it was tells you where to act.
+**When the prompt is processed again, Flair shows the measurement.** Every request should extend the previous one, so the endpoint only processes what is new. The endpoint itself reports how many prompt tokens it reused from its cache, and Flair watches that number: when most of a prompt had to be processed again, a line after the turn says how many tokens and in how many requests — `cache · 78k prompt tokens were processed again in 1 request (…)`. In brackets, as a hint, what had changed on Flair's side (another agent took the turn, the conversation was rewritten, a side request ran in between); if nothing had, it says so — the endpoint simply did not reuse its cache. Nothing is reported on inference alone: a request that differs from the previous one but is served from cache stays silent, and an endpoint that never reports cache figures is never accused.
+
+**Plan mode.** `/plan` puts the session in plan mode: the agent can read, search and explore, but edits and commands are refused, and it answers with a precise plan instead. `/plan` again (or `/plan off`) lets it execute. The refusal happens when a tool is about to run — the tool list and the system prompt do not change, so the **prefix cache is untouched** — and the model is told in your next message, so it does not waste a step trying. The prompt shows `plan` while it is on, and it holds regardless of `FLAIR_AUTO_APPROVE`.
+
+**The agent knows where it is.** Both agents (and the `explore` sub-agent) are told the working directory in their system prompt, and that "this folder" or "here" means that directory — so "there is a manual in this folder" makes the agent list the folder instead of searching the whole computer. The general agent's file tools accept paths relative to it (`.` is the folder itself). The path is stable for the whole session, so it costs nothing in cache; `/root` updates it for both agents, and the rebuilt agent keeps the session state — memory, background jobs, checkpoints, plan mode.
 
 **Slot pinning for llama-server.** A slot keeps the evaluated prompt in its KV cache. A request with a different prompt on the same slot — the `explore` sub-agent, the router, the fallback summary — replaces it, and the next step of the conversation starts from zero. With `LOCAL_SLOT_MAIN` and `LOCAL_SLOT_SIDE` set to two different slots, Flair sends the conversation and the side requests to separate ones (`id_slot`). The server must have at least two slots (`--parallel 2`, and `--kv-unified` so they share the context instead of halving it); with a single slot every id selects the same one. Unset, nothing is sent.
 

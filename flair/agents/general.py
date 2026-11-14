@@ -25,7 +25,9 @@ def build(cfg, provider, conversation=None, **callbacks) -> Agent:
         cfg=cfg,
         provider=provider,
         toolset=Toolset(tools),
-        system_prompt=prompts.load("general"),
+        # La cartella di lavoro: il CLI vi entra all'avvio (e a ogni /root), quindi è
+        # anche la base dei percorsi relativi dei tool di questo agente.
+        system_prompt=prompts.load("general") + prompts.location(cfg.root),
         conversation=conversation,
         **callbacks,
     )

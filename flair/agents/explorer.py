@@ -22,7 +22,8 @@ def build(cfg, provider, conversation=None, **callbacks) -> Agent:
     # per un tool che risponderebbe «non disponibile» — token spesi e un passo
     # potenzialmente sprecato. Gestire processi non è il mestiere di un esploratore.
     readonly = [t for t in coding_tools.TOOLS if not (t.destructive or t.background)]
-    system_prompt = prompts.load("explorer") + prompts.project_instructions(cfg.root)
+    system_prompt = (prompts.load("explorer") + prompts.location(cfg.root)
+                     + prompts.project_instructions(cfg.root))
     return Agent(
         name="explorer",
         cfg=cfg,

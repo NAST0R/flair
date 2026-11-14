@@ -204,7 +204,7 @@ def search_files(ctx: ToolContext, query: str = "", extensions: list[str] | None
     "List the contents of any folder on the computer (one level).",
     {
         "type": "object",
-        "properties": {"path": {"type": "string", "description": "Folder (absolute or ~). Default: home."}},
+        "properties": {"path": {"type": "string", "description": "Folder: absolute, ~, or relative to the working directory (\".\" is the working directory itself). Default: home."}},
     },
 )
 def list_directory(ctx: ToolContext, path: str = "~") -> str:
@@ -221,7 +221,7 @@ def list_directory(ctx: ToolContext, path: str = "~") -> str:
     {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File path (absolute or ~)."},
+            "path": {"type": "string", "description": "File path: absolute, ~, or relative to the working directory."},
             "offset": {"type": "integer", "description": "First line (1-based). Default 1."},
             "limit": {"type": "integer", "description": "Maximum number of lines."},
         },
@@ -243,7 +243,7 @@ def read_file(ctx: ToolContext, path: str, offset: int = 1, limit: int | None = 
     {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File path (absolute or ~)."},
+            "path": {"type": "string", "description": "File path: absolute, ~, or relative to the working directory."},
             "content": {"type": "string", "description": "Full file content."},
             "append": {"type": "boolean", "description": "Append instead of overwriting (to write a large file in parts). Default false."},
         },
@@ -264,7 +264,7 @@ def write_file(ctx: ToolContext, path: str, content: str, append: bool = False) 
     {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File path (absolute or ~)."},
+            "path": {"type": "string", "description": "File path: absolute, ~, or relative to the working directory."},
             "old_string": {"type": "string", "description": "Exact text to replace."},
             "new_string": {"type": "string", "description": "New text."},
             "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)."},

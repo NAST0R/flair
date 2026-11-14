@@ -123,6 +123,10 @@ class ToolContext:
     jobs: Any = None
     # Checkpoint dei file per /rewind e /diff (Checkpoints). None = non tracciati.
     checkpoints: Any = None
+    # Modalità piano (/plan): i tool distruttivi non vengono eseguiti, il modello
+    # descrive cosa farebbe. È uno stato di SESSIONE letto al momento dell'esecuzione:
+    # elenco dei tool e system prompt non cambiano, quindi la cache del prefisso regge.
+    plan_mode: bool = False
 
 
 @dataclass

@@ -17,6 +17,28 @@ def load(name: str) -> str:
     return path.read_text(encoding="utf-8")
 
 
+_LOCATION = (
+    "\n\n## Where you are\n"
+    "Working directory: `{path}`\n"
+    "When the user says \"this folder\", \"here\" or \"the current directory\", they mean this "
+    "directory: look in it first — list it — before searching anywhere else. Relative paths "
+    "are resolved against it, and \".\" is the directory itself.\n"
+)
+
+
+def location(root: Path) -> str:
+    """Dice al modello IN CHE CARTELLA sta lavorando. Senza, «in questa cartella trovi
+    un manuale» non aveva alcun referente: l'agente generico non riceveva il percorso
+    da nessuna parte, il suo `list_directory` partiva dalla home, e si metteva a
+    cercare per tutto il computer un file che aveva sotto mano.
+
+    Sta nel system prompt perché è stabile per tutta la sessione (cambia solo con
+    /root, che è già un confine in cui i prompt vengono ricostruiti): nessun effetto
+    sulla cache del prefisso. Niente elenco dei file: invecchierebbe appena l'agente
+    ne crea o ne cancella uno, e un `list_directory(".")` è sempre aggiornato."""
+    return _LOCATION.format(path=Path(root).resolve())
+
+
 def project_instructions(root: Path) -> str:
     """Legge il primo file di istruzioni di progetto presente nella root (o '')."""
     for name in PROJECT_INSTRUCTION_FILES:

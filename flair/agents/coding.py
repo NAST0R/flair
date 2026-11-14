@@ -13,7 +13,8 @@ from ..tools import web as web_tools
 
 
 def build(cfg, provider, conversation=None, **callbacks) -> Agent:
-    system_prompt = prompts.load("coding") + prompts.project_instructions(cfg.root)
+    system_prompt = (prompts.load("coding") + prompts.location(cfg.root)
+                     + prompts.project_instructions(cfg.root))
     # Tool del progetto + ricerca web (sola lettura) + delega di ricerca a un
     # sub-agente in sola lettura (`explore`) + scaletta dei passi (`plan`) per
     # i task multi-step.

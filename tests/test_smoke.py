@@ -932,6 +932,7 @@ def test_stop_flow():
 
 
 def test_keyboard_interrupt_during_model_call():
+    from flair.core.agent import _INTERRUPTED_REPLY
     # Ctrl-C DURANTE la chiamata al modello (lo scenario dello stallo di rete): l'agente
     # non deve crashare, deve chiudere il turno come "stopped" lasciando la conversazione
     # valida. Nessun tool_call è stato emesso, quindi niente da "richiudere".
@@ -943,7 +944,14 @@ def test_keyboard_interrupt_during_model_call():
     check("ctrl-c (modello): chiamata tentata", fake.i == 1, fake.i)
     roles = [m["role"] for m in agent.messages]
     check("ctrl-c (modello): nessun tool_call pendente", "tool" not in roles, roles)
-    check("ctrl-c (modello): ultimo messaggio è dell'utente", roles[-1] == "user", roles)
+    # Dopo l'interruzione resta una breve risposta dell'agente: la conversazione
+    # alterna i ruoli e il prossimo prompt prosegue oltre il punto già elaborato dal
+    # server (v. test_interrupt_keeps_prefix). Prima l'ultimo messaggio era
+    # dell'utente, e il successivo ne avrebbe fatti due consecutivi.
+    check("ctrl-c (modello): la conversazione si chiude con la risposta-segnaposto",
+          roles[-1] == "assistant" and agent.messages[-1]["content"] == _INTERRUPTED_REPLY, roles)
+    check("ctrl-c (modello): la domanda dell'utente è intatta",
+          agent.messages[-2] == {"role": "user", "content": "fai un check"}, str(agent.messages[-2]))
 
 
 def test_keyboard_interrupt_mid_tools():
@@ -2909,6 +2917,7 @@ def test_english_surface():
         _CTX_NOTE_COMPACTED,
         _CTX_NOTE_WARN,
         _IMAGE_REJECTED_NOTE,
+        _INTERRUPTED_REPLY,
         _PLAN_MODE_REFUSAL,
         _SUMMARIZE_ON_PREFIX,
         _SUMMARIZE_PREAMBLE,
@@ -2930,6 +2939,7 @@ def test_english_surface():
         "modalità piano accesa (al modello)": _PLAN_ON_NOTE_CLI,
         "modalità piano spenta (al modello)": _PLAN_OFF_NOTE_CLI,
         "rifiuto in modalità piano": _PLAN_MODE_REFUSAL,
+        "risposta-segnaposto dopo un Ctrl-C": _INTERRUPTED_REPLY,
         "blocco «dove sei» nel system prompt": _LOCATION_BLOCK,
         "avviso contesto al modello": _CTX_NOTE_WARN,
         "nota immagine rigettata": _IMAGE_REJECTED_NOTE,
@@ -5867,6 +5877,132 @@ mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
 
 
+def test_interrupt_keeps_prefix():
+    """Dopo un Ctrl-C mentre il modello sta generando, il prompt successivo deve
+    cominciare con TUTTO il prompt interrotto, intestazione della risposta compresa.
+
+    Dal campo: a turno finito normalmente, un nuovo messaggio costava 1-2k token di
+    prefill; dopo un Ctrl-C, tutti i 90k. Il prompt interrotto termina con
+    `<|im_start|>assistant`, ed è lì che il server ha il suo stato salvato; un
+    messaggio utente messo subito dopo la domanda diverge pochi caratteri PRIMA. I
+    modelli ad attenzione ibrida (Qwen 27B) non sanno tornare indietro senza uno
+    stato salvato, e rielaborano tutto. Una breve risposta dell'agente in mezzo
+    riporta il caso interrotto alla forma di quello naturale."""
+    import io as _io
+    import json as _json
+    import os as _os
+    import tempfile as _tf
+
+    from rich.console import Console as _Console
+
+    from flair.cli import CLI
+    from flair.core.agent import _INTERJECT_PREFIX, _INTERRUPTED_REPLY
+
+    def render(messages: list) -> str:
+        """Il formato di chat di Qwen (ChatML): il prompt inviato termina con
+        l'intestazione della risposta dell'agente."""
+        def body(m):
+            c = m.get("content")
+            text = c if isinstance(c, str) else _json.dumps(c, sort_keys=True)
+            return text + _json.dumps(m.get("tool_calls") or "", sort_keys=True)
+        return "".join(f"<|im_start|>{m['role']}\n{body(m)}<|im_end|>\n" for m in messages) \
+            + "<|im_start|>assistant\n"
+
+    def session(script, interrupt_at, decision):
+        root = Path(_tf.mkdtemp(prefix="flair_intr_")).resolve()
+        (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        cli = CLI(cfg_for(root))
+        cli.console = _Console(file=_io.StringIO(), width=200)
+
+        class Interrupting(FakeProvider):
+            def complete(self, messages, **kw):
+                if len(self.seen) == interrupt_at:
+                    self.seen.append([dict(m) for m in messages])
+                    raise KeyboardInterrupt
+                return super().complete(messages, **kw)
+
+        prov = Interrupting(script)
+        for a in cli.agents.values():
+            a.provider = prov
+            a.on_interrupt = lambda: decision
+        cli.provider = prov
+        return cli, prov, root
+
+    cwd = _os.getcwd()
+    roots = []
+    try:
+        cases = (
+            ("al primo passo", [LLMResponse(content="ok")], 0),
+            ("a metà turno, dopo un tool",
+             [LLMResponse(tool_calls=[tc("read_file", path="a.py")]), LLMResponse(content="ok")], 1),
+        )
+        for label, script, at in cases:
+            # ── Ctrl-C → stop → nuovo messaggio (lo scenario segnalato) ──────
+            cli, prov, root = session(list(script), at, ("stop", ""))
+            roots.append(root)
+            cli.run_task("analizza il progetto", agent_key="coding")
+            interrupted = prov.seen[at]
+            cli.run_task("continua", agent_key="coding")
+            after = prov.seen[at + 1]
+            check(f"interruzione {label}: il nuovo prompt contiene TUTTO quello interrotto, "
+                  "intestazione compresa",
+                  render(after).startswith(render(interrupted)),
+                  f"diverge a {next((i for i, (a, b) in enumerate(zip(render(interrupted), render(after), strict=False)) if a != b), -1)}"
+                  f" di {len(render(interrupted))}")
+            check(f"interruzione {label}: subito dopo c'è la risposta-segnaposto",
+                  after[len(interrupted)] == {"role": "assistant", "content": _INTERRUPTED_REPLY},
+                  str(after[len(interrupted)]))
+            roles = [m["role"] for m in after]
+            check(f"interruzione {label}: nessun messaggio utente consecutivo",
+                  not any(a == b == "user" for a, b in zip(roles, roles[1:], strict=False)), str(roles))
+
+            # ── Ctrl-C → continua con un messaggio ───────────────────────────
+            cli, prov, root = session(list(script), at, ("continue", "sii breve"))
+            roots.append(root)
+            cli.run_task("analizza il progetto", agent_key="coding")
+            interrupted, after = prov.seen[at], prov.seen[at + 1]
+            check(f"interruzione {label} + messaggio: il prompt interrotto resta prefisso intero",
+                  render(after).startswith(render(interrupted)))
+            tail = after[len(interrupted):]
+            check(f"interruzione {label} + messaggio: segnaposto, poi il messaggio dell'utente",
+                  [m["role"] for m in tail] == ["assistant", "user"]
+                  and _INTERJECT_PREFIX in tail[1]["content"] and "sii breve" in tail[1]["content"],
+                  str(tail))
+
+            # ── Ctrl-C → continua SENZA messaggio: la richiesta si ripete identica ─
+            cli, prov, root = session(list(script), at, ("continue", ""))
+            roots.append(root)
+            cli.run_task("analizza il progetto", agent_key="coding")
+            check(f"interruzione {label}, continua senza messaggio: richiesta ripetuta IDENTICA",
+                  prov.seen[at + 1] == prov.seen[at])
+            check(f"interruzione {label}, continua senza messaggio: nessun segnaposto",
+                  not any(m.get("content") == _INTERRUPTED_REPLY for m in cli.convo.messages))
+
+        # ── Il segnaposto non è una risposta da rileggere con /last ──────────
+        cli, prov, root = session([LLMResponse(content="ok")], 0, ("stop", ""))
+        roots.append(root)
+        cli.run_task("analizza", agent_key="coding")
+        cli._dispatch("/last")
+        check("interruzione: /last non mostra il segnaposto come risposta",
+              "has not replied" in cli.console.file.getvalue())
+
+        # ── Ctrl-C durante un TOOL: lì la risposta del modello c'è già ───────
+        cfg = cfg_for(roots[0])
+        cfg.auto_approve = False
+        agent = coding_agent.build(
+            cfg, FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="b.py", content="1")])]),
+            approve=lambda n, a: (_ for _ in ()).throw(KeyboardInterrupt()),
+            on_interrupt=lambda: ("stop", ""))
+        agent.run("scrivi")
+        check("interruzione durante un tool: nessun segnaposto (la risposta esiste già)",
+              not any(m.get("content") == _INTERRUPTED_REPLY for m in agent.convo.messages)
+              and [m["role"] for m in agent.convo.messages] == ["user", "assistant", "tool"])
+    finally:
+        _os.chdir(cwd)
+        for r in roots:
+            shutil.rmtree(r, ignore_errors=True)
+
+
 def test_working_directory_awareness():
     """Gli agenti sanno IN CHE CARTELLA lavorano. Difetto dal campo: «in questa cartella
     trovi un manuale» non aveva alcun referente — l'agente generico non riceveva il
@@ -7101,27 +7237,37 @@ def test_audit_fixes():
         roles = [m["role"] for m in ag.convo.messages]
         check("audit: Ctrl-C al primo passo → nessun messaggio utente consecutivo",
               not any(a == b == "user" for a, b in zip(roles, roles[1:], strict=False)), str(roles))
-        first = ag.convo.messages[0]["content"]
-        check("audit: il task originale resta PREFISSO del messaggio (cache)",
-              first.startswith("spiegami il modulo X"), first[:60])
-        check("audit: e la nota è arrivata al modello",
-              _INTERJECT_PREFIX in first and "sii breve" in first, first)
+        # La domanda resta INTATTA: il messaggio dell'utente arriva come messaggio a
+        # sé, dopo una breve risposta dell'agente. (Prima veniva accodato al testo
+        # della domanda: i ruoli alternavano, ma il prompt divergeva DENTRO la domanda
+        # — prima del punto in cui il server aveva già elaborato tutto.)
+        from flair.core.agent import _INTERRUPTED_REPLY
+        check("audit: la domanda originale è intatta",
+              ag.convo.messages[0] == {"role": "user", "content": "spiegami il modulo X"},
+              str(ag.convo.messages[0]))
+        check("audit: segue la risposta-segnaposto dell'agente",
+              ag.convo.messages[1] == {"role": "assistant", "content": _INTERRUPTED_REPLY})
+        note_msg = ag.convo.messages[2]
+        check("audit: e la nota è arrivata al modello, come messaggio a sé",
+              note_msg["role"] == "user" and _INTERJECT_PREFIX in note_msg["content"]
+              and "sii breve" in note_msg["content"], str(note_msg))
         check("audit: il turno si conclude", res.stopped_reason == "done", res.stopped_reason)
-        # Il modello ha ricevuto UN messaggio utente, che contiene entrambe le cose.
         sent = prov.seen[-1]
         check("audit: la richiesta successiva alterna correttamente i ruoli",
-              [m["role"] for m in sent if m["role"] != "system"] == ["user"],
+              [m["role"] for m in sent if m["role"] != "system"] == ["user", "assistant", "user"],
               str([m["role"] for m in sent]))
 
-        # Con un allegato (contenuto multipart) la nota diventa una parte di testo in coda.
+        # Con un allegato la domanda multipart resta com'è: nulla le viene aggiunto.
         prov_mm = InterruptFirst([LLMResponse(content="ok")])
         ag_mm = coding_agent.build(cfg_for(root), prov_mm, on_interrupt=lambda: ("continue", "guarda in basso"))
-        ag_mm.run([{"type": "text", "text": "cosa vedi?"},
-                   {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])
-        mm = ag_mm.convo.messages[0]["content"]
-        check("audit: con allegato la nota è una parte di testo IN CODA",
-              isinstance(mm, list) and mm[0]["text"] == "cosa vedi?" and "guarda in basso" in mm[-1]["text"],
-              str(mm)[:120])
+        original_mm = [{"type": "text", "text": "cosa vedi?"},
+                       {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
+        ag_mm.run([dict(part) for part in original_mm])
+        check("audit: con allegato la domanda multipart NON viene modificata",
+              ag_mm.convo.messages[0]["content"] == original_mm, str(ag_mm.convo.messages[0])[:120])
+        check("audit: e la nota segue come messaggio a sé",
+              [m["role"] for m in ag_mm.convo.messages[:3]] == ["user", "assistant", "user"]
+              and "guarda in basso" in ag_mm.convo.messages[2]["content"])
 
         # Dopo i tool il comportamento resta quello di prima: messaggio nuovo.
         calls: list[int] = []
@@ -7733,6 +7879,7 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_interrupt_keeps_prefix()
     test_working_directory_awareness()
     test_plan_mode()
     test_prefix_watch_slots_and_saved_output()

@@ -88,6 +88,10 @@ _PLAN_MODE_REFUSAL = (
     "⚠️ Plan mode is on: nothing was changed or run. Describe precisely what you would "
     "do — which files, which edits, which commands, in order — and stop there. The user "
     "turns plan mode off with /plan once the plan is approved.")
+# Registrata come risposta dell'agente quando un Ctrl-C lo ferma mentre sta ancora
+# generando (v. Agent._interjected): fa sì che il prompt successivo prosegua oltre
+# il punto in cui il server ha già elaborato quello interrotto.
+_INTERRUPTED_REPLY = "[Interrupted by the user before I could answer.]"
 _INTERJECT_PREFIX = "[The user interrupted you to say: "
 # Contatore del contesto mostrato AL MODELLO (opt-in, FLAIR_CTX_TELL_MODEL).
 _CTX_NOTE = "[context: {used} of {limit} used before automatic compaction]"
@@ -360,10 +364,10 @@ class Agent:
                 try:
                     resp = self._complete(tools=schemas, think=deep)
                 except KeyboardInterrupt:
-                    # Ctrl-C durante la chiamata: la risposta parziale è perduta (il
-                    # passo va ripetuto), ma il prefisso non è cambiato, quindi la
-                    # ripetizione è quasi tutta cache-hit.
-                    if not self._interjected(turn_usage):
+                    # Ctrl-C durante la chiamata: la risposta parziale è perduta, ma
+                    # la conversazione viene lasciata in una forma che il server può
+                    # proseguire senza rielaborare tutto (v. _interjected).
+                    if not self._interjected(turn_usage, during_generation=True):
                         self.ctx.pending_images = []
                         return AgentResult("", turn_usage, step, "stopped")
                     continue
@@ -453,54 +457,51 @@ class Agent:
         self.ctx.delegated_usage = Usage()
         return turn_usage + d
 
-    def _interjected(self, turn_usage: Usage) -> bool:
+    def _interjected(self, turn_usage: Usage, during_generation: bool = False) -> bool:
         """Chiede all'umano cosa fare dopo un Ctrl-C. Ritorna True se il turno deve
         CONTINUARE (eventualmente con un messaggio appena inserito), False se va
         chiuso — che è anche il comportamento quando nessun callback è configurato
         (headless, script, `-p`): là non c'è nessuno a cui chiedere.
 
-        Il messaggio entra come messaggio UTENTE dopo i risultati dei tool, cioè
-        nello stesso punto già usato per gli allegati immagine: append-only,
-        pairing tool_call/tool intatto, prefisso in cache non toccato."""
-        if not self.on_interrupt:
-            return False
-        try:
-            decision, note = self.on_interrupt()
-        except Exception:  # noqa: BLE001 — un errore nel chiedere non deve nascondere il Ctrl-C
-            return False
-        if decision != "continue":
+        `during_generation`: il Ctrl-C ha fermato il modello mentre stava ancora
+        scrivendo (ragionamento o tool call), quindi in conversazione non c'è nessuna
+        sua risposta. In quel caso, prima di ciò che segue, si registra una breve
+        risposta dell'agente. Due ragioni, entrambe misurate:
+
+        1. CACHE. Il prompt interrotto terminava con l'intestazione della risposta
+           dell'agente, ed è lì che il server ha il suo stato salvato. Un messaggio
+           utente messo subito dopo la domanda fa divergere il prompt qualche
+           carattere PRIMA di quel punto. Per i modelli ad attenzione ibrida, che non
+           sanno tornare indietro senza uno stato salvato, significa rielaborare
+           tutto: 90k token invece di 1-2k. Con la risposta in mezzo il prompt
+           coincide fino a quel punto, come quando un turno finisce da solo.
+        2. RUOLI. Senza, restavano due messaggi utente consecutivi, che i template di
+           chat ad alternanza rigida rifiutano.
+
+        Se si prosegue SENZA messaggio non si aggiunge nulla: la richiesta viene
+        ripetuta identica, che è già il caso più favorevole.
+
+        Il messaggio dell'utente entra come messaggio a sé — append-only, pairing
+        tool_call/tool intatto. (Prima, al primo passo, veniva accodato al testo
+        della domanda per evitare i due messaggi utente consecutivi: ma così il
+        prompt divergeva DENTRO la domanda, col medesimo costo.)"""
+        decision, note = "stop", ""
+        if self.on_interrupt:
+            try:
+                decision, note = self.on_interrupt()
+            except Exception:  # noqa: BLE001 — un errore nel chiedere non deve nascondere il Ctrl-C
+                decision, note = "stop", ""
+        resume = decision == "continue"
+        if during_generation and (note or not resume):
+            last = self.convo.messages[-1] if self.convo.messages else None
+            if last is not None and last.get("role") != "assistant":
+                self.convo.messages.append({"role": "assistant", "content": _INTERRUPTED_REPLY})
+        if not resume:
             return False
         if note:
-            self._append_user_note(f"{_INTERJECT_PREFIX}{note}]")
+            self.convo.messages.append({"role": "user", "content": f"{_INTERJECT_PREFIX}{note}]"})
         self._flush_pending_images()
         return True
-
-    def _append_user_note(self, text: str) -> None:
-        """Consegna al modello un testo dell'utente arrivato a turno in corso.
-
-        Di norma è un messaggio utente nuovo, dopo i risultati dei tool. Ma se
-        l'ultimo messaggio è GIÀ un messaggio utente — succede interrompendo la
-        primissima chiamata del turno, quando in coda c'è ancora la richiesta — un
-        secondo messaggio utente consecutivo verrebbe rifiutato da alcuni template
-        di chat locali (quelli che impongono l'alternanza dei ruoli, come Gemma),
-        cioè il turno fallirebbe proprio mentre lo si sta correggendo. In quel caso
-        il testo si ACCODA al contenuto di quel messaggio.
-
-        CACHE: quel messaggio non è stato confermato (indice >= sent_upto: la
-        chiamata è stata interrotta), e comunque si aggiunge in CODA al suo
-        contenuto senza riscriverlo — il testo originale resta prefisso, quindi
-        anche un server che ne avesse già messo in cache una parte la riutilizza."""
-        last_idx = len(self.convo.messages) - 1
-        last = self.convo.messages[last_idx] if last_idx >= 0 else None
-        if last is not None and last.get("role") == "user" and last_idx >= self.convo.sent_upto:
-            content = last.get("content")
-            if isinstance(content, str):
-                last["content"] = f"{content}\n\n{text}"
-                return
-            if isinstance(content, list):
-                last["content"] = [*content, {"type": "text", "text": text}]
-                return
-        self.convo.messages.append({"role": "user", "content": text})
 
     @staticmethod
     def _drop_context_notes(messages: list[dict]) -> None:

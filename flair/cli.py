@@ -33,7 +33,7 @@ from .agents import general as general_agent
 from .checkpoints import Checkpoints
 from .config import Config, load_config
 from .core import router
-from .core.agent import _SUMMARY_HEADER, Approval, Conversation, content_text
+from .core.agent import _INTERRUPTED_REPLY, _SUMMARY_HEADER, Approval, Conversation, content_text
 from .core.tool import ToolError
 from .llm import Usage, create_provider
 from .memory import SessionMemory
@@ -1263,7 +1263,8 @@ class CLI:
         n = int(sel) if sel else 1
         replies = [text for m in self.convo.messages
                    if m.get("role") == "assistant" and not m.get("tool_calls")
-                   and (text := content_text(m.get("content")).strip())]
+                   and (text := content_text(m.get("content")).strip())
+                   and text != _INTERRUPTED_REPLY]     # segnaposto di un Ctrl-C, non una risposta
         compacted = any(m.get("role") == "user" and
                         content_text(m.get("content")).startswith(_SUMMARY_HEADER.strip())
                         for m in self.convo.messages)

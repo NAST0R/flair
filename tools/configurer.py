@@ -141,6 +141,23 @@ CATALOG: tuple[Field, ...] = (
           "Enable ONLY if the server was started with its mmproj projector loaded."),
 
     # ── Generation / loop ────────────────────────────────────────────────────
+    Field("Local", "LOCAL_KEEP_REASONING", "bool", "true",
+          "Send the model's earlier reasoning back to the local server, so each step "
+          "continues its own line of thought instead of re-deriving it from the "
+          "question. The SERVER must keep it too: start llama-server with "
+          "--reasoning-preserve, or preserve_thinking:true in the template kwargs. "
+          "It costs context (the reasoning stays in the conversation); false = the "
+          "previous behavior, every step starts from the visible artifacts only."),
+    Field("Local", "LOCAL_SLOT_MAIN", "int", None,
+          "llama-server slot for the MAIN conversation (sent as id_slot). The slot "
+          "keeps the evaluated prompt in its KV cache: pinning the conversation to "
+          "one slot and side requests to another stops them from evicting each "
+          "other. Needs a server started with at least two slots (--parallel 2, "
+          "ideally --kv-unified). Leave empty to let the server choose.", min=0),
+    Field("Local", "LOCAL_SLOT_SIDE", "int", None,
+          "llama-server slot for SIDE requests — the explore sub-agent, the router, "
+          "the fallback summary — whose prompt differs from the conversation. Must "
+          "differ from LOCAL_SLOT_MAIN to have any effect.", min=0),
     Field("Generation", "FLAIR_MAX_TOKENS", "int", "8000",
           "Max output tokens per request. Raise it if max-effort reasoning chains "
           "get truncated (32000 is a safe working value for hard tasks).", min=1),
@@ -180,23 +197,6 @@ CATALOG: tuple[Field, ...] = (
           "when to consolidate what it found instead of discovering it after the "
           "compaction. Append-only by design: it never rewrites what was already "
           "sent, so the prefix cache is untouched. false = counters only on screen."),
-    Field("Local inference", "LOCAL_KEEP_REASONING", "bool", "true",
-          "Send the model's earlier reasoning back to the local server, so each step "
-          "continues its own line of thought instead of re-deriving it from the "
-          "question. The SERVER must keep it too: start llama-server with "
-          "--reasoning-preserve, or preserve_thinking:true in the template kwargs. "
-          "It costs context (the reasoning stays in the conversation); false = the "
-          "previous behavior, every step starts from the visible artifacts only."),
-    Field("Local inference", "LOCAL_SLOT_MAIN", "int", None,
-          "llama-server slot for the MAIN conversation (sent as id_slot). The slot "
-          "keeps the evaluated prompt in its KV cache: pinning the conversation to "
-          "one slot and side requests to another stops them from evicting each "
-          "other. Needs a server started with at least two slots (--parallel 2, "
-          "ideally --kv-unified). Leave empty to let the server choose.", min=0),
-    Field("Local inference", "LOCAL_SLOT_SIDE", "int", None,
-          "llama-server slot for SIDE requests — the explore sub-agent, the router, "
-          "the fallback summary — whose prompt differs from the conversation. Must "
-          "differ from LOCAL_SLOT_MAIN to have any effect.", min=0),
     Field("Coding", "FLAIR_POST_EDIT_CMD", "str", None,
           "Command run on every file the coding agent edits, e.g. "
           "`ruff check {path}` or `python -m py_compile {path}` ({path} is the "

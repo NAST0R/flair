@@ -4541,6 +4541,19 @@ def test_configurer():
         uncatalogued = sorted(read_env - {f.key for f in conf.CATALOG})
         check("configurer: ogni env letta da config.py è nel catalogo",
               uncatalogued == [], ", ".join(uncatalogued))
+        # Ogni opzione sta nella SCHEDA del suo provider. La GUI crea una scheda per
+        # ogni nome di sezione: tre opzioni LOCAL_* etichettate «Local inference»
+        # invece di «Local» erano finite su una scheda a parte, lontane dalle altre
+        # impostazioni locali — presenti nel catalogo, quindi invisibili al controllo
+        # di parità qui sopra. Visto eseguendo la GUI vera.
+        for prefix, section in (("LOCAL_", "Local"), ("DEEPSEEK_", "DeepSeek"), ("OPENAI_", "OpenAI")):
+            stray = [(f.key, f.section) for f in conf.CATALOG
+                     if f.key.startswith(prefix) and f.section != section]
+            check(f"configurer: ogni {prefix}* sta nella scheda «{section}»", stray == [], str(stray))
+        sections = list(dict.fromkeys(f.section for f in conf.CATALOG))
+        doubles = [(a, b) for a in sections for b in sections
+                   if a != b and b.lower().startswith(a.lower() + " ")]
+        check("configurer: nessuna scheda è il doppione di un'altra", doubles == [], str(doubles))
     finally:
         for k in [k for k in _os.environ
                   if k.startswith(("FLAIR_", "DEEPSEEK_", "OPENAI_", "LOCAL_", "TAVILY_"))]:

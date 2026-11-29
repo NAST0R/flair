@@ -38,6 +38,7 @@ from typing import Any
 from openai import (
     APIConnectionError,
     APITimeoutError,
+    BadRequestError,
     InternalServerError,
     OpenAI,
     RateLimitError,
@@ -414,6 +415,12 @@ class OpenAICompatProvider(LLMProvider):
     # il campo viene rimosso a request-time (copiando SOLO i dict interessati:
     # la cronologia condivisa non viene mai mutata).
     keeps_reasoning_history: bool = False
+    # Va conservato anche il ragionamento delle risposte FINALI (senza tool call)?
+    # DeepSeek lo ignora nei turni senza tool, quindi no. Un server locale con il
+    # «preserve thinking» attivo invece rimette nel prompt ogni blocco di pensiero:
+    # se manca quello dell'ultima risposta, il prompt non coincide più con ciò che
+    # il server ha appena generato e la sua cache va riportata indietro.
+    keeps_final_reasoning: bool = False
     # Le fasce orarie peak/off-peak sono un attributo del listino UFFICIALE
     # DeepSeek: solo quel provider (su quell'endpoint) le attiva. Default: flat.
     banded_pricing: bool = False
@@ -482,6 +489,39 @@ class OpenAICompatProvider(LLMProvider):
             params["temperature"] = pc.temperature
 
     def complete(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        think: bool = False,
+        max_tokens: int | None = None,
+        stream: bool = False,
+        on_delta: OnDelta | None = None,
+        on_reasoning: OnDelta | None = None,
+        on_reasoning_delta: OnDelta | None = None,
+        tool_choice: str | None = None,
+    ) -> LLMResponse:
+        """Esegue la richiesta; se l'endpoint RIFIUTA il ragionamento rimandato
+        indietro, riprova una volta senza e smette di mandarlo per il resto della
+        sessione. Vale per ogni provider che lo conserva (DeepSeek ufficiale, server
+        locali): un endpoint che non conosce il campo non deve far fallire il turno.
+        Lo si riconosce dal 400 che nomina il ragionamento; un 400 qualunque si
+        propaga com'è. Il ritento parte dagli stessi messaggi — la rimozione avviene
+        su copie a request-time — quindi la cronologia non viene toccata."""
+        def send() -> LLMResponse:
+            return self._request(messages, tools=tools, think=think, max_tokens=max_tokens,
+                                 stream=stream, on_delta=on_delta, on_reasoning=on_reasoning,
+                                 on_reasoning_delta=on_reasoning_delta, tool_choice=tool_choice)
+        try:
+            return send()
+        except BadRequestError as exc:
+            if self.keeps_reasoning_history and "reasoning" in str(exc).lower():
+                log.warning("Endpoint rejected the reasoning passback: retrying without it.")
+                self.keeps_reasoning_history = False
+                self.keeps_final_reasoning = False
+                return send()
+            raise
+
+    def _request(
         self,
         messages: list[dict],
         tools: list[dict] | None = None,

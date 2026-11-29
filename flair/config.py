@@ -306,6 +306,9 @@ class Config:
     # Slot di llama-server per le due corsie (v. LocalProvider._apply_lane): la
     # conversazione principale e le richieste laterali (sub-agente, router,
     # riassunto di ripiego). None = non inviare `id_slot`, lascia scegliere al server.
+    # Il provider locale rimanda al server il ragionamento dei passi precedenti
+    # (v. LocalProvider). Spento, ogni passo riparte dai soli artefatti visibili.
+    local_keep_reasoning: bool = True
     local_slot_main: int | None = None
     local_slot_side: int | None = None
 
@@ -506,6 +509,7 @@ def load_config() -> Config:
         bg_keep_finished=_int("FLAIR_BG_KEEP_FINISHED", 5),
         context_warn_ratio=_float("FLAIR_CTX_WARN", 0.85),
         context_tell_model=_bool("FLAIR_CTX_TELL_MODEL", False),
+        local_keep_reasoning=_bool("LOCAL_KEEP_REASONING", True),
         local_slot_main=_opt_int("LOCAL_SLOT_MAIN"),
         local_slot_side=_opt_int("LOCAL_SLOT_SIDE"),
         post_edit_cmd=os.getenv("FLAIR_POST_EDIT_CMD", ""),

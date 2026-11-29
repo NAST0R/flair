@@ -31,12 +31,9 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
-
-from openai import BadRequestError
 
 from ..config import _model_key, deepseek_first_party
-from .base import LLMResponse, OpenAICompatProvider
+from .base import OpenAICompatProvider
 
 # Alias storici che portano la modalità NEL NOME: per loro il thinking non si
 # configura per parametro. Tutto il resto (deepseek-flash, deepseek-v4-pro, …)
@@ -65,29 +62,6 @@ class DeepSeekProvider(OpenAICompatProvider):
         self.first_party = deepseek_first_party(cfg.active.base_url)
         self.keeps_reasoning_history = self.first_party
         self.banded_pricing = self.first_party
-
-    def complete(self, messages: list[dict], tools: list[dict] | None = None,
-                 think: bool = False, max_tokens: int | None = None, stream: bool = False,
-                 on_delta: Callable[[str], None] | None = None,
-                 on_reasoning: Callable[[str], None] | None = None,
-                 on_reasoning_delta: Callable[[str], None] | None = None,
-                 tool_choice: str | None = None) -> LLMResponse:
-        try:
-            return super().complete(messages, tools=tools, think=think, max_tokens=max_tokens,
-                                    stream=stream, on_delta=on_delta, on_reasoning=on_reasoning,
-                                    on_reasoning_delta=on_reasoning_delta, tool_choice=tool_choice)
-        except BadRequestError as exc:
-            # Cintura per endpoint sconosciuti (es. first-party FORZATO via env su
-            # un host che poi rigetta il passback): si degrada al profilo compat e
-            # si ritenta una volta — lo strip avviene in _build_params, su copie.
-            # Da lì in poi il profilo resta compat: niente loop di tentativi.
-            if self.keeps_reasoning_history and "reasoning" in str(exc).lower():
-                log.warning("Endpoint rejected the reasoning passback: retrying with the compat profile.")
-                self.keeps_reasoning_history = False
-                return super().complete(messages, tools=tools, think=think, max_tokens=max_tokens,
-                                        stream=stream, on_delta=on_delta, on_reasoning=on_reasoning,
-                                        on_reasoning_delta=on_reasoning_delta, tool_choice=tool_choice)
-            raise
 
     def _apply_reasoning(self, params, model: str, think: bool) -> None:
         # Parametro standard: in ENTRAMBI i profili (DeepSeek la accetta sempre).

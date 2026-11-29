@@ -3418,7 +3418,8 @@ def test_local_provider():
     cfg.local.temperature = 0.8
     params2 = prov._build_params([{"role": "user", "content": "ciao"}], None, False, None)
     check("local: LOCAL_TEMPERATURE esplicita viene inviata", params2.get("temperature") == 0.8, params2)
-    check("local: reasoning history spogliata (default base)", prov.keeps_reasoning_history is False)
+    check("local: il ragionamento dei passi precedenti viene rimandato (default)",
+          prov.keeps_reasoning_history is True and prov.keeps_final_reasoning is True)
 
 
 def test_read_documents():
@@ -5877,6 +5878,152 @@ mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
 
 
+def test_reasoning_preserved_for_local():
+    """Preserve thinking sul provider locale. Dal campo: a ogni passo il modello
+    ripartiva da «the user is asking X…», perché flair gli rimandava le sue tool
+    call ma TOGLIEVA il ragionamento che le aveva motivate. Ora il ragionamento
+    torna al server, identico a come è arrivato, e il server lo rimette nel prompt
+    (se avviato con --reasoning-preserve / preserve_thinking:true)."""
+    import os as _os
+    import tempfile as _tf
+    from types import SimpleNamespace as _NS
+
+    from openai import BadRequestError as _BadRequest
+
+    from flair.llm.local import LocalProvider
+    from flair.llm.openai import OpenAIProvider
+
+    thought = "\n  The user wants X.  I should read a.py first.\n"   # spazi e a capo intatti
+    history = [
+        {"role": "system", "content": "s"},
+        {"role": "user", "content": "fai X"},
+        {"role": "assistant", "content": "", "reasoning_content": thought,
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "x = 1"},
+    ]
+
+    def local(keep: bool | None = None) -> LocalProvider:
+        for k in ("LOCAL_KEEP_REASONING",):
+            _os.environ.pop(k, None)
+        cfg = cfg_for(Path("."))
+        cfg.provider = "local"
+        if keep is not None:
+            cfg.local_keep_reasoning = keep
+        return LocalProvider(cfg)
+
+    # ── Di default il ragionamento torna al server, INTATTO ──────────────────
+    prov = local()
+    rec = _Recorder()
+    prov._client = _NS(chat=_NS(completions=rec))
+    prov.complete(history)
+    sent = rec.kwargs["messages"]
+    check("ragionamento: il passo successivo riceve il ragionamento del precedente",
+          sent[2].get("reasoning_content") == thought, repr(sent[2].get("reasoning_content")))
+    check("ragionamento: testo identico a come è arrivato (nessuno spazio toccato)",
+          sent[2]["reasoning_content"] is thought or sent[2]["reasoning_content"] == thought)
+
+    # ── LOCAL_KEEP_REASONING=false: il comportamento di prima ────────────────
+    off = local(keep=False)
+    rec_off = _Recorder()
+    off._client = _NS(chat=_NS(completions=rec_off))
+    off.complete(history)
+    check("ragionamento: spento → tolto dalla richiesta, come prima",
+          "reasoning_content" not in rec_off.kwargs["messages"][2])
+    check("ragionamento: la cronologia NON viene mutata (la rimozione è su copie)",
+          history[2]["reasoning_content"] == thought)
+    _os.environ["LOCAL_KEEP_REASONING"] = "false"
+    try:
+        check("ragionamento: l'opzione si legge dall'ambiente",
+              load_config().local_keep_reasoning is False)
+    finally:
+        _os.environ.pop("LOCAL_KEEP_REASONING", None)
+    check("ragionamento: attivo se la variabile non è impostata",
+          load_config().local_keep_reasoning is True)
+
+    # ── OpenAI resta com'era: la sua API non accetta il campo ────────────────
+    oa_cfg = cfg_for(Path("."))
+    oa_cfg.provider = "openai"
+    oa = OpenAIProvider(oa_cfg)
+    oa_rec = _Recorder()
+    oa._client = _NS(chat=_NS(completions=oa_rec))
+    oa.complete(history)
+    check("ragionamento: OpenAI continua a NON riceverlo",
+          "reasoning_content" not in oa_rec.kwargs["messages"][2] and oa.keeps_final_reasoning is False)
+
+    # ── Rete di sicurezza: un endpoint che rifiuta il campo ──────────────────
+    def bad_request(text: str) -> _BadRequest:
+        return _BadRequest(text, body=None,
+                           response=httpx.Response(400, request=httpx.Request("POST", "https://x")))
+
+    strict = local()
+    strict_rec = _Recorder([bad_request("Extra inputs are not permitted: messages.2.reasoning_content"),
+                            _fake_response()])
+    strict._client = _NS(chat=_NS(completions=strict_rec))
+    strict.complete(history)
+    check("ragionamento: endpoint che rifiuta il campo → ritento riuscito senza",
+          strict_rec.calls == 2 and "reasoning_content" not in strict_rec.kwargs["messages"][2],
+          str(strict_rec.calls))
+    check("ragionamento: e da lì in poi non viene più mandato",
+          strict.keeps_reasoning_history is False and strict.keeps_final_reasoning is False)
+    other = local()
+    other._client = _NS(chat=_NS(completions=_Recorder(bad_request("context length exceeded"))))
+    raised = False
+    try:
+        other.complete(history)
+    except _BadRequest:
+        raised = True
+    check("ragionamento: un 400 che non riguarda il ragionamento si propaga, senza spegnere nulla",
+          raised and other.keeps_reasoning_history is True)
+
+    # ── L'agente: salva anche il ragionamento della risposta FINALE ──────────
+    root = Path(_tf.mkdtemp(prefix="flair_reason_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+
+        def run(keeps_final: bool):
+            fake = FakeProvider([
+                LLMResponse(tool_calls=[tc("read_file", path="a.py")], reasoning="penso al tool"),
+                LLMResponse(content="ecco", reasoning="penso alla risposta"),
+                LLMResponse(content="seguito", reasoning="terzo pensiero"),
+            ])
+            fake.keeps_final_reasoning = keeps_final
+            agent = coding_agent.build(cfg_for(root), fake)
+            agent.run("leggi a.py")
+            agent.run("e poi?")
+            return agent, fake
+
+        agent, fake = run(keeps_final=True)
+        assistants = [m for m in agent.convo.messages if m["role"] == "assistant"]
+        check("ragionamento: quello dei turni con tool è salvato (come prima)",
+              assistants[0].get("reasoning_content") == "penso al tool")
+        check("ragionamento: col preserve thinking si salva anche quello della risposta finale",
+              assistants[1].get("reasoning_content") == "penso alla risposta", str(assistants[1]))
+        second_turn = fake.seen[2]
+        check("ragionamento: il turno dopo lo riceve nel prompt",
+              any(m.get("reasoning_content") == "penso alla risposta" for m in second_turn))
+        check("ragionamento: ogni richiesta estende la precedente (cache intatta)",
+              fake.seen[1][:len(fake.seen[0])] == fake.seen[0]
+              and fake.seen[2][:len(fake.seen[1])] == fake.seen[1])
+
+        agent_ds, _fake = run(keeps_final=False)
+        finals = [m for m in agent_ds.convo.messages if m["role"] == "assistant" and not m.get("tool_calls")]
+        check("ragionamento: senza quell'opzione le risposte finali restano senza (DeepSeek invariato)",
+              all("reasoning_content" not in m for m in finals))
+
+        # Un ragionamento troncato a metà (nessun contenuto) non è una risposta da riproporre.
+        cut = FakeProvider([LLMResponse(content="", reasoning="pensiero interrotto", finish_reason="length")])
+        cut.keeps_final_reasoning = True
+        agent_cut = coding_agent.build(cfg_for(root), cut)
+        agent_cut.run("x")
+        check("ragionamento: troncato senza contenuto → non salvato",
+              all("reasoning_content" not in m for m in agent_cut.convo.messages))
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_interrupt_keeps_prefix():
     """Dopo un Ctrl-C mentre il modello sta generando, il prompt successivo deve
     cominciare con TUTTO il prompt interrotto, intestazione della risposta compresa.
@@ -7879,6 +8026,7 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_reasoning_preserved_for_local()
     test_interrupt_keeps_prefix()
     test_working_directory_awareness()
     test_plan_mode()

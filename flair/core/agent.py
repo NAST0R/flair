@@ -390,7 +390,15 @@ class Agent:
                             "If the user asks to continue, RESUME exactly from this point, "
                             "without starting over or repeating what is already written above.]"
                         )
-                    self.convo.messages.append({"role": "assistant", "content": stored})
+                    final: dict = {"role": "assistant", "content": stored}
+                    if has_content and resp.reasoning and getattr(self.provider, "keeps_final_reasoning", False):
+                        # Preserve thinking: il server rimette nel prompt i blocchi di
+                        # pensiero, compreso quello di QUESTA risposta. Senza, il prompt
+                        # del turno dopo non coincide con ciò che il server ha appena
+                        # generato. Solo se c'è un contenuto: un ragionamento troncato a
+                        # metà non è una risposta da riproporre.
+                        final["reasoning_content"] = resp.reasoning
+                    self.convo.messages.append(final)
                     return AgentResult(resp.content, turn_usage, step, "done", truncated=truncated)
 
                 step += 1
@@ -930,13 +938,15 @@ class Agent:
                 for tc in resp.tool_calls
             ],
         }
-        # Protocollo thinking V4 (DeepSeek): nei turni CON tool call il reasoning
-        # dell'assistant deve tornare all'API nelle richieste successive, così il
-        # modello RIPRENDE il filo invece di ri-ragionare da zero sui soli artefatti
-        # visibili (e i doc minacciano un 400 se manca). Nei turni SENZA tool il
-        # server lo ignora: lo omettiamo per non pagare token inutili. I provider
-        # che non accettano il campo lo spogliano a request-time (mai mutando la
-        # cronologia: append-only e cache del prefisso restano intatti).
+        # Nei turni CON tool call il reasoning dell'assistant deve tornare al modello
+        # nelle richieste successive, così RIPRENDE il filo invece di ri-ragionare da
+        # zero sui soli artefatti visibili: senza, a ogni passo riparte da «the user
+        # is asking X…». Vale per DeepSeek (protocollo thinking V4: i doc minacciano
+        # un 400 se manca) e per i server locali con il preserve thinking. Il
+        # ragionamento delle risposte FINALI viene salvato a parte, solo per i
+        # provider che lo usano (v. keeps_final_reasoning). I provider che non
+        # accettano il campo lo spogliano a request-time (mai mutando la cronologia:
+        # append-only e cache del prefisso restano intatti).
         if resp.tool_calls and resp.reasoning:
             msg["reasoning_content"] = resp.reasoning
         return msg

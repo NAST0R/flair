@@ -9,8 +9,14 @@ Differenze rispetto alla base, pensate per llama-server:
   Inviare il default 0.0 li sovrascriverebbe col greedy — e il greedy coi
   modelli thinking Qwen produce loop di ripetizione. LOCAL_TEMPERATURE la
   invia esplicitamente se impostata (>= 0).
-- `keeps_reasoning_history` resta False (default base): coerente con
-  `preserve_thinking:false` nel template — il thinking passato non torna.
+- il ragionamento dei passi precedenti TORNA al server (LOCAL_KEEP_REASONING,
+  attivo di default): llama-server accetta `reasoning_content` nei messaggi
+  dell'assistente e lo rimette nel prompt se il template lo prevede, altrimenti
+  lo ignora. Prima veniva tolto a ogni richiesta, e il modello — che vedeva le
+  proprie tool call ma non il perché — ripartiva ogni volta dalla domanda
+  («the user is asking X…»). Perché abbia effetto il SERVER deve conservarlo:
+  `--reasoning-preserve`, o `preserve_thinking:true` nei kwargs del template.
+  Se un endpoint rifiuta il campo, la classe base riprova senza e smette.
 Il reasoning arriva come `reasoning_content` (llama-server con --jinja lo
 estrae dai blocchi <think> di default): pannello e spinner funzionano già.
 """
@@ -23,6 +29,17 @@ from .base import OpenAICompatProvider
 class LocalProvider(OpenAICompatProvider):
     name = "local"
     token_param = "max_tokens"
+
+    def __init__(self, cfg) -> None:
+        super().__init__(cfg)
+        # Attributi d'ISTANZA (come il profilo di DeepSeek): la rete di sicurezza
+        # della classe base può spegnerli per questo endpoint senza toccare gli altri.
+        keep = bool(getattr(cfg, "local_keep_reasoning", True))
+        self.keeps_reasoning_history = keep
+        # Anche quello delle risposte finali: col preserve thinking il server lo
+        # rimette nel prompt, e così il prompt del turno dopo prosegue esattamente
+        # da ciò che è stato generato.
+        self.keeps_final_reasoning = keep
 
     def _apply_reasoning(self, params: dict, model: str, think: bool) -> None:
         pc = self.cfg.active

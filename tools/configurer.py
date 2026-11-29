@@ -180,6 +180,13 @@ CATALOG: tuple[Field, ...] = (
           "when to consolidate what it found instead of discovering it after the "
           "compaction. Append-only by design: it never rewrites what was already "
           "sent, so the prefix cache is untouched. false = counters only on screen."),
+    Field("Local inference", "LOCAL_KEEP_REASONING", "bool", "true",
+          "Send the model's earlier reasoning back to the local server, so each step "
+          "continues its own line of thought instead of re-deriving it from the "
+          "question. The SERVER must keep it too: start llama-server with "
+          "--reasoning-preserve, or preserve_thinking:true in the template kwargs. "
+          "It costs context (the reasoning stays in the conversation); false = the "
+          "previous behavior, every step starts from the visible artifacts only."),
     Field("Local inference", "LOCAL_SLOT_MAIN", "int", None,
           "llama-server slot for the MAIN conversation (sent as id_slot). The slot "
           "keeps the evaluated prompt in its KV cache: pinning the conversation to "

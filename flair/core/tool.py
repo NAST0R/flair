@@ -147,6 +147,11 @@ class Tool:
     # lo stesso job è il suo mestiere, mentre quattro avvii identici sarebbero
     # davvero quattro processi identici e devono restare sotto il rilevatore.
     background: bool = False
+    # Il tool AGISCE sulla macchina senza essere una scrittura: avvia un programma,
+    # apre un file o un indirizzo, cambia gli appunti. Alla scrivania è una comodità
+    # e non chiede conferma; in read_only però scompare, perché «sola lettura» che
+    # può lanciare un eseguibile qualunque non è sola lettura.
+    acts: bool = False
     _accepts: frozenset = field(init=False, repr=False, compare=False)
     _var_kw: bool = field(init=False, repr=False, compare=False)
     _types: dict = field(init=False, repr=False, compare=False)
@@ -213,13 +218,19 @@ class Tool:
 
 
 def tool(name: str, description: str, parameters: dict, destructive: bool = False,
-         stages_media: bool = False, background: bool = False):
+         stages_media: bool = False, background: bool = False, acts: bool = False):
     """Decoratore che trasforma una funzione `(ctx, **args) -> str` in un Tool."""
     def deco(fn: Callable[..., str]) -> Tool:
         return Tool(name=name, description=description, parameters=parameters,
                     func=fn, destructive=destructive, stages_media=stages_media,
-                    background=background)
+                    background=background, acts=acts)
     return deco
+
+
+def read_only_safe(tools: list[Tool]) -> list[Tool]:
+    """I tool che restano in modalità read_only: né scritture, né comandi, né job in
+    background, né azioni sulla macchina. Un solo punto per entrambi gli agenti."""
+    return [t for t in tools if not (t.destructive or t.background or t.acts)]
 
 
 class Toolset:

@@ -37,9 +37,10 @@ from .core.agent import _INTERRUPTED_REPLY, _SUMMARY_HEADER, Approval, Conversat
 from .core.tool import ToolError
 from .llm import Usage, create_provider
 from .memory import SessionMemory
+from .permissions import parse_rules
 from .session_log import SessionLogger, setup_file_logging
 from .session_store import SessionStore
-from .tools import fs, images
+from .tools import all_tool_names, fs, images
 from .tools.jobs import BackgroundJobs
 
 _TOOL_ICON = {
@@ -192,6 +193,7 @@ _COMMANDS: tuple[tuple[str, str, str, str], ...] = (
     ("think-model", "/think-model <name>", "switch the thinking model at runtime", "_cmd_think_model"),
     ("compact", "/compact", "compact the active agent's context now", "_cmd_compact"),
     ("plan", "/plan [on|off]", "plan mode: the agent describes the changes without making them", "_cmd_plan"),
+    ("permissions", "/permissions", "the permission rules in force for this session", "_cmd_permissions"),
     ("context", "/context", "what is filling the context, by category", "_cmd_context"),
     ("last", "/last [n]", "show the agent's last reply in full (or the n-th last)", "_cmd_last"),
     ("rewind", "/rewind [n|files]", "undo the file edits of the last n turns (and the conversation)", "_cmd_rewind"),
@@ -1212,6 +1214,26 @@ class CLI:
         running = sum(1 for j in rows if j.running)
         self.console.print(f"[dim]{len(rows)} job(s), {running} running:[/dim]\n{body}\n")
 
+    def _cmd_permissions(self, arg: str) -> None:
+        """Le regole di permesso attive (configurazione + riga di comando) e come
+        vengono trattate le chiamate che nessuna regola copre."""
+        p = self.cfg.permissions
+        if self.cfg.read_only:
+            mode = "read-only: writes, commands and actions on the machine are not available"
+        elif self.cfg.auto_approve:
+            mode = "everything is approved automatically, except what a deny rule forbids"
+        elif self.cfg.unattended:
+            mode = "unattended: what no allow rule covers is refused"
+        else:
+            mode = "what no rule covers asks for confirmation"
+        self.console.print(f"[bold]Permissions[/bold] [dim]— {mode}[/dim]")
+        for label, rules in (("deny", p.deny), ("allow", p.allow)):
+            for rule in rules:
+                self.console.print(f"  [cyan]{label:5s}[/cyan] {escape(str(rule))}")
+        if not p:
+            self.console.print("  [dim]no rules (FLAIR_ALLOW / FLAIR_DENY, or --allow / --deny)[/dim]")
+        self.console.print()
+
     def _cmd_plan(self, arg: str) -> None:
         """Modalità piano: i tool distruttivi (modifiche, comandi) non vengono
         eseguiti e l'agente risponde con un piano. Né l'elenco dei tool né il system
@@ -1514,6 +1536,20 @@ def _build_config(args) -> Config:
         cfg.read_only = True
     if args.max_cost is not None:
         cfg.max_cost = args.max_cost
+    if args.unattended:
+        cfg.unattended = True
+    # Le regole dalla riga di comando si AGGIUNGONO a quelle della configurazione.
+    try:
+        cfg.permissions = cfg.permissions.extended(
+            allow=tuple(r for text in args.allow or () for r in parse_rules(text)),
+            deny=tuple(r for text in args.deny or () for r in parse_rules(text)))
+    except ValueError as exc:
+        raise ValueError(f"--allow/--deny: {exc}") from None
+    unknown = cfg.permissions.unknown_tools(all_tool_names())
+    if unknown:
+        # Un refuso in una regola NEGA la renderebbe inerte in silenzio: meglio
+        # non partire.
+        raise ValueError("permission rules name tools that do not exist: " + ", ".join(unknown))
     return cfg
 
 
@@ -1533,6 +1569,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--yes", action="store_true", help="auto-approve destructive tools")
     ap.add_argument("--read-only", dest="read_only", action="store_true",
                     help="unattended execution: disables destructive tools (writes/edits/commands)")
+    ap.add_argument("--allow", action="append", metavar="RULE",
+                    help="permit a tool call without asking: tool or tool(pattern), "
+                         "e.g. \"run_command(git status*)\" (repeatable)")
+    ap.add_argument("--deny", action="append", metavar="RULE",
+                    help="forbid a tool call, even with --yes: tool or tool(pattern) (repeatable)")
+    ap.add_argument("--unattended", action="store_true",
+                    help="nobody can approve: what no rule allows is refused and the agent goes on")
     ap.add_argument("--max-cost", dest="max_cost", type=float, default=None,
                     help="HARD session cost cap in USD: past it, the task stops")
     ap.add_argument("--json", action="store_true", help="with -p: emit a JSON object (for automation)")

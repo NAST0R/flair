@@ -181,6 +181,7 @@ REPL commands:
 | `/think-model <name>` | switch the thinking model at runtime |
 | `/compact` | compact the active agent's context now |
 | `/plan [on\|off]` | plan mode: the agent describes the changes without making them |
+| `/permissions` | the permission rules in force for this session |
 | `/context` | what is filling the context, by category |
 | `/last [n]` | show the agent's last reply in full (or the n-th last) |
 | `/rewind [n\|files]` | undo the file edits of the last n turns (and the conversation) |
@@ -235,7 +236,9 @@ echo "audit the auth module" | flair -p - --read-only --quiet   # task from stdi
 
 - **`--json`** prints exactly one JSON object on stdout (and nothing else): `ok`, `agent`, `stopped_reason`, `response`, `steps`, `truncated`, `usage`, `cost_usd`, `tools`, `files_changed`. On error or interruption it still emits a JSON object, so the contract is reliable. Human-oriented notes go to stderr.
 - **Exit codes** reflect the outcome, not just success: `0` done, `2` max-steps, `3` loop, `4` stopped (something needed approval, or was interrupted), `5` budget exceeded, `1` error, `130` interrupted. A scheduler can branch on these.
-- **`--read-only`** disables every destructive tool (write / edit / `run_command` / `run_powershell`) in both agents — the agent can read, search, browse and reason, but cannot change anything. Ideal for monitoring, reporting and audit jobs. (`FLAIR_READ_ONLY=true`.)
+- **`--read-only`** disables every destructive tool (write / edit / `run_command` / `run_powershell`) in both agents — the agent can read, search, browse and reason, but cannot change anything. It also drops the tools that *act* on the machine without writing: launching an application, opening a file or a URL, setting the clipboard. Ideal for monitoring, reporting and audit jobs. (`FLAIR_READ_ONLY=true`.)
+- **Permission rules** sit between "approve everything" and "read-only". A rule is a tool name, or `tool(pattern)` where `*` is a wildcard matched against the command (for tools that run one) or the path (for tools that act on a file). **`--allow RULE`** lets a call run without asking, **`--deny RULE`** forbids it — deny wins over allow and holds even with `--yes`. Both are repeatable and add to `FLAIR_ALLOW` / `FLAIR_DENY`. The rules are enforced by Flair when a tool is about to run, not by the model, and the tool list sent to the model does not change — so the prefix cache is untouched. An allow pattern never covers a command that chains, pipes or redirects: `git status; rm -rf x` does not pass for `run_command(git status*)`. Rules come only from Flair's own configuration or the command line: a cloned project cannot grant itself permissions. `/permissions` shows the ones in force.
+- **`--unattended`** is for runs where nobody can answer a confirmation: a call that no allow rule covers is refused — the agent is told, goes on and reports what it could not do — instead of stopping the whole run at the first question. (`FLAIR_UNATTENDED=true`.) Typical combination: `--unattended --allow "run_command(git status*)" --deny web_fetch`.
 - **`--max-cost <usd>`** is a hard ceiling on the **session** cost: when the cumulative spend reaches it, the run stops (`stopped_reason: "budget"`) before the next paid call — no surprise bills. (`FLAIR_MAX_COST`.) Combined with the existing `--max-steps` (60 by default), runaway loops are bounded both ways.
 - **`--quiet`** (`-q`) prints only the final answer. **`-p -`** reads the task from stdin.
 

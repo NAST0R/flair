@@ -83,6 +83,14 @@ _ATTACHED_IMAGES_PREFIX = prune.ATTACHED_IMAGES_PREFIX  # unica fonte: la potatu
 _IMAGE_REJECTED_NOTE = "[image removed: the endpoint rejected it]"
 # Messaggio che l'umano inserisce a metà turno (Ctrl-C → "message"): entra come
 # messaggio utente, quindi append-only — nessuna rottura del prefisso in cache.
+# Risultati di un tool fermato dalle regole di permesso (v. flair/permissions.py).
+_DENIED_BY_RULE = (
+    "⚠️ '{name}' was not run: a permission rule denies this call. Do not retry it — "
+    "continue without it, and say in your answer what you could not do.")
+_UNATTENDED_REFUSAL = (
+    "⚠️ '{name}' was not run: this is an unattended run, nobody can approve it and no "
+    "permission rule allows this call. Continue with what is allowed, and say in your "
+    "answer what you could not do.")
 # Risultato di un tool distruttivo chiesto in modalità piano (/plan).
 _PLAN_MODE_REFUSAL = (
     "⚠️ Plan mode is on: nothing was changed or run. Describe precisely what you would "
@@ -1123,14 +1131,27 @@ class Agent:
             sig = self._sig(name, args)
             recent[sig] = recent.get(sig, 0) + 1
 
-        if t.destructive and getattr(self.ctx, "plan_mode", False):
+        # Regole di permesso: NEGA vale per qualunque tool e vince su tutto, anche
+        # sull'approvazione automatica; PERMETTI risparmia la conferma.
+        verdict = self.cfg.permissions.decide(name, args)
+        refusal = None
+        if verdict == "deny":
+            refusal = _DENIED_BY_RULE.format(name=name)
+        elif t.destructive and getattr(self.ctx, "plan_mode", False):
             # Prima del gate e a prescindere da FLAIR_AUTO_APPROVE: in modalità piano
             # non si chiede nemmeno conferma, perché non si esegue nulla.
+            refusal = _PLAN_MODE_REFUSAL
+        elif (t.destructive and self.cfg.unattended and not self.cfg.auto_approve
+              and verdict != "allow"):
+            # Nessuno può confermare: si rifiuta e si prosegue, invece di fermare
+            # l'intera esecuzione alla prima domanda senza risposta.
+            refusal = _UNATTENDED_REFUSAL.format(name=name)
+        if refusal is not None:
             if self.on_result:
-                self.on_result(name, _PLAN_MODE_REFUSAL, False)
-            return _PLAN_MODE_REFUSAL, False
+                self.on_result(name, refusal, False)
+            return refusal, False
         approval = Approval(allowed=True)
-        if t.destructive and not self.cfg.auto_approve and self.approve:
+        if t.destructive and not self.cfg.auto_approve and verdict != "allow" and self.approve:
             approval = _as_approval(self.approve(name, args))
             if approval.stop:
                 if self.on_result:

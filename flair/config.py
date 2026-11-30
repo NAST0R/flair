@@ -9,10 +9,12 @@ per-modello e chiavi per la ricerca web.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+
+from .permissions import Permissions, parse_rules
 
 try:
     from dotenv import load_dotenv
@@ -349,6 +351,11 @@ class Config:
     # Sicurezza
     auto_approve: bool = False
     read_only: bool = False                 # esecuzione non presidiata: nessun tool distruttivo
+    # Regole di permesso (v. flair/permissions.py) e modalità senza umano: ciò che
+    # nessuna regola permette viene RIFIUTATO — e l'agente prosegue — invece di
+    # fermare l'esecuzione alla prima conferma che nessuno può dare.
+    permissions: Permissions = field(default_factory=Permissions)
+    unattended: bool = False
     max_cost: float = 0.0                   # tetto HARD di costo sessione (USD); 0 = nessun limite
 
     # Pricing (stima di costo, risolto dal modello veloce attivo)
@@ -426,6 +433,14 @@ def _think_steps() -> str:
     if val not in ("first", "all"):
         raise ValueError(f"Invalid FLAIR_THINK_STEPS: {val!r} (use 'first' or 'all').")
     return val
+
+
+def _rules(name: str):
+    """Regole di permesso da una variabile; l'errore nomina la variabile."""
+    try:
+        return parse_rules(os.getenv(name, ""))
+    except ValueError as exc:
+        raise ValueError(f"{name}: {exc}") from None
 
 
 def _opt_int(name: str) -> int | None:
@@ -531,6 +546,8 @@ def load_config() -> Config:
         memory_max_chars=_int("FLAIR_MEMORY_MAX_CHARS", 4000),
         auto_approve=_bool("FLAIR_AUTO_APPROVE", False),
         read_only=_bool("FLAIR_READ_ONLY", False),
+        permissions=Permissions(allow=_rules("FLAIR_ALLOW"), deny=_rules("FLAIR_DENY")),
+        unattended=_bool("FLAIR_UNATTENDED", False),
         max_cost=_float("FLAIR_MAX_COST", 0.0),
     )
     # Prezzi: un'unica fonte di verità (modello attivo + override FLAIR_PRICE_*),

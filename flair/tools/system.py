@@ -63,6 +63,7 @@ def _user_dirs() -> list[Path]:
         "properties": {"url": {"type": "string", "description": "URL to open (https://...). To open just the browser use about:blank."}},
         "required": ["url"],
     },
+    acts=True,
 )
 def open_url(ctx: ToolContext, url: str) -> str:
     if not (url.startswith("http://") or url.startswith("https://") or url.startswith("about:")):
@@ -84,6 +85,7 @@ def open_url(ctx: ToolContext, url: str) -> str:
         "properties": {"path": {"type": "string", "description": "Path of the file or folder (absolute or ~)."}},
         "required": ["path"],
     },
+    acts=True,
 )
 def open_path(ctx: ToolContext, path: str) -> str:
     p = Path(path).expanduser()
@@ -111,6 +113,7 @@ def open_path(ctx: ToolContext, path: str) -> str:
         "properties": {"name": {"type": "string", "description": "Application name or executable."}},
         "required": ["name"],
     },
+    acts=True,
 )
 def open_application(ctx: ToolContext, name: str) -> str:
     try:
@@ -452,6 +455,7 @@ def clipboard_get(ctx: ToolContext) -> str:
         "properties": {"text": {"type": "string", "description": "Text to copy to the clipboard."}},
         "required": ["text"],
     },
+    acts=True,
 )
 def clipboard_set(ctx: ToolContext, text: str) -> str:
     ok, err = _clipboard_set(text)

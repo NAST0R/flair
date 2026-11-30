@@ -287,6 +287,17 @@ CATALOG: tuple[Field, ...] = (
     Field("Safety", "FLAIR_READ_ONLY", "bool", "false",
           "Unattended execution: disables destructive tools entirely (writes/"
           "edits/commands) in both agents. Ideal for read-only scheduled jobs."),
+    Field("Safety", "FLAIR_ALLOW", "str", None,
+          "Tool calls permitted without asking, separated by ';'. A rule is a tool name, "
+          "or tool(pattern) where * is a wildcard matched against the command or the path: "
+          "run_command(git status*); edit_file(docs/*). A pattern never covers a command "
+          "that chains or redirects (; && | > $( ...): those still ask."),
+    Field("Safety", "FLAIR_DENY", "str", None,
+          "Tool calls that are always refused, even with auto-approve. Same syntax as "
+          "FLAIR_ALLOW; deny wins over allow. Example: run_command(rm *); web_fetch."),
+    Field("Safety", "FLAIR_UNATTENDED", "bool", "false",
+          "Nobody is there to approve: a call that no allow rule covers is refused and the "
+          "agent goes on, instead of stopping the run at the first question."),
     Field("Safety", "FLAIR_MAX_COST", "float", "0.0",
           "HARD session cost cap (USD): past it, the task stops. 0 = no limit.",
           min=0.0),

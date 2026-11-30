@@ -2936,6 +2936,7 @@ def test_english_surface():
         _UNATTENDED_REFUSAL,
     )
     from flair.core.prune import STUB
+    from flair.hooks import _BLOCKED as _HOOK_BLOCKED
     from flair.prompts import _LOCATION as _LOCATION_BLOCK
     from flair.tools.subagent import _footer
     runtime = {
@@ -2952,6 +2953,7 @@ def test_english_surface():
         "modalità piano spenta (al modello)": _PLAN_OFF_NOTE_CLI,
         "rifiuto in modalità piano": _PLAN_MODE_REFUSAL,
         "rifiuto per regola di permesso": _DENIED_BY_RULE,
+        "rifiuto per blocco di un hook": _HOOK_BLOCKED,
         "rifiuto in esecuzione non presidiata": _UNATTENDED_REFUSAL,
         "risposta-segnaposto dopo un Ctrl-C": _INTERRUPTED_REPLY,
         "blocco «dove sei» nel system prompt": _LOCATION_BLOCK,
@@ -5909,6 +5911,333 @@ mvxG3PzvoQtnuoakgM1eE0cwTwvhl0OUT9RO3mLLc8EfaOBxYeTS
 -----END CERTIFICATE-----"""
 
 
+def test_line_input():
+    """Lettura dei messaggi nel REPL (flair/lineinput.py), senza dipendenze: blocchi
+    su più righe ovunque, cronologia dove esiste `readline` (non su Windows)."""
+    import os as _os
+    import subprocess as _sp
+    import sys as _sys
+    import tempfile as _tf
+
+    from flair import lineinput as _li
+
+    class Scripted:
+        """Console finta: restituisce righe prestabilite (o solleva un'eccezione)."""
+        def __init__(self, lines: list) -> None:
+            self.lines, self.prompts, self.printed = list(lines), [], []
+
+        def input(self, markup: str) -> str:
+            self.prompts.append(markup)
+            item = self.lines.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        def print(self, *a, **k) -> None:
+            self.printed.append(a)
+
+    # ── Blocchi su più righe ─────────────────────────────────────────────────
+    c = Scripted(["ciao"])
+    check("input: una riga normale passa com'è", _li.read_message(c, "> ") == "ciao" and c.prompts == ["> "])
+    c = Scripted(['"""', "riga uno", "", "    riga indentata", '"""'])
+    check("input: un blocco unisce le righe, righe vuote e rientri compresi",
+          _li.read_message(c, "> ") == "riga uno\n\n    riga indentata")
+    check("input: dentro il blocco il prompt è quello di continuazione",
+          c.prompts[0] == "> " and all(p != "> " for p in c.prompts[1:]) and len(c.prompts) == 5)
+    c = Scripted(['dimmi cosa significa """ in Python'])
+    check('input: tre virgolette DENTRO una frase non aprono un blocco',
+          _li.read_message(c, "> ") == 'dimmi cosa significa """ in Python')
+    c = Scripted(['  """  ', "x", '"""'])
+    check("input: gli spazi attorno al delimitatore non contano", _li.read_message(c, "> ") == "x")
+    c = Scripted(['"""', "C:\\Users\\Nastor\\", '"""'])
+    check("input: un percorso Windows che finisce con una barra rovesciata resta intatto",
+          _li.read_message(c, "> ") == "C:\\Users\\Nastor\\")
+    c = Scripted(["guarda in C:\\temp\\"])
+    check("input: e a fine riga NON apre una continuazione",
+          _li.read_message(c, "> ") == "guarda in C:\\temp\\" and len(c.prompts) == 1)
+    c = Scripted(['"""', "a metà", KeyboardInterrupt()])
+    check("input: Ctrl-C dentro un blocco lo annulla senza uscire dal REPL",
+          _li.read_message(c, "> ") == "" and c.printed)
+    for exc in (KeyboardInterrupt, EOFError):
+        raised = False
+        try:
+            _li.read_message(Scripted([exc()]), "> ")
+        except exc:
+            raised = True
+        check(f"input: {exc.__name__} al prompt normale si propaga, come sempre", raised)
+    raised = False
+    try:
+        _li.read_message(Scripted(['"""', "x", EOFError()]), "> ")
+    except EOFError:
+        raised = True
+    check("input: la fine dell'input dentro un blocco si propaga", raised)
+
+    # ── Il prompt per readline ───────────────────────────────────────────────
+    styled = "\x1b[2m12k/110k\x1b[0m \x1b[1;32m▶\x1b[0m "
+    wrapped = _li.readline_prompt(styled)
+    check("input: ogni sequenza di stile è marcata come non stampabile per readline",
+          wrapped.count("\001") == 4 and wrapped.count("\002") == 4
+          and "\001\x1b[1;32m\002" in wrapped, repr(wrapped))
+    check("input: il testo visibile del prompt non cambia",
+          _li._ANSI.sub("", wrapped.replace("\001", "").replace("\002", "")) == "12k/110k ▶ ")
+
+    # Un terminale che non sa rappresentare il prompt non deve far cadere il REPL.
+    ascii_prompt = _li.readline_prompt("\x1b[1;32m▶\x1b[0m ", encoding="ascii")
+    check("input: su un terminale ASCII il prompt resta stampabile (nessuna eccezione)",
+          ascii_prompt.encode("ascii") and "▶" not in ascii_prompt and "\x1b[1;32m" in ascii_prompt,
+          repr(ascii_prompt))
+    check("input: su un terminale UTF-8 il prompt resta com'è",
+          "▶" in _li.readline_prompt("\x1b[1;32m▶\x1b[0m ", encoding="utf-8"))
+    check("input: il prompt di continuazione è ASCII puro", _li._CONTINUATION.isascii())
+
+    # ── Mai nelle esecuzioni non presidiate ──────────────────────────────────
+    check("input: senza terminale la cronologia non si attiva",
+          _li.enable_history(Path(_tf.mkdtemp()) / "h") is False)
+    repo = str(Path(__file__).resolve().parent.parent)
+    probe = _sp.run([_sys.executable, "-c",
+                     "import sys, flair.cli; print('readline' in sys.modules)"],
+                    capture_output=True, text=True, cwd=repo, timeout=60)
+    check("input: caricare flair NON carica readline (sporcherebbe l'uscita delle esecuzioni headless)",
+          probe.stdout.strip() == "False", probe.stdout + probe.stderr[-200:])
+
+    # ── Dal vero, attraverso uno pseudo-terminale (dove esiste) ──────────────
+    if _os.name == "nt":
+        return                      # niente pty né readline: su Windows resta la console
+    import pty as _pty
+    import select as _select
+    import time as _time
+
+    child = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from rich.console import Console\n"
+        "from flair import lineinput\n"
+        "console = Console()\n"
+        "print('ATTIVA=' + str(lineinput.enable_history(Path(sys.argv[1]))), flush=True)\n"
+        "for _ in range(int(sys.argv[2])):\n"
+        "    print('LETTO=' + repr(lineinput.read_message(console, '[bold green]\\u25b6[/bold green] ')), flush=True)\n"
+    )
+
+    def terminal_session(history: Path, keys: list[bytes], reads: int, encoding: str = "utf-8") -> list[str]:
+        master, slave = _pty.openpty()
+        env = dict(_os.environ, TERM="xterm", PYTHONPATH=repo, PYTHONIOENCODING=encoding)
+        proc = _sp.Popen([_sys.executable, "-c", child, str(history), str(reads)],
+                         stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+        _os.close(slave)
+        out = b""
+
+        def drain(wait: float) -> None:
+            nonlocal out
+            end = _time.time() + wait
+            while _time.time() < end:
+                ready, _, _ = _select.select([master], [], [], 0.05)
+                if ready:
+                    try:
+                        out += _os.read(master, 4096)
+                    except OSError:
+                        return
+
+        # I tasti restano nel buffer del terminale finché il processo non li legge:
+        # non serve indovinare i tempi, la sincronizzazione è l'uscita del processo.
+        for key in keys:
+            _os.write(master, key)
+        deadline = _time.time() + 30
+        while proc.poll() is None and _time.time() < deadline:
+            drain(0.1)
+        if proc.poll() is None:
+            proc.kill()
+        drain(0.3)
+        _os.close(master)
+        text = out.decode("utf-8", "replace").replace("\r", "")
+        return [ln for ln in text.split("\n") if ln.startswith(("ATTIVA=", "LETTO="))]
+
+    hist = Path(_tf.mkdtemp(prefix="flair_hist_")) / "history"
+    up = b"\x1b[A"
+    first = terminal_session(hist, [b"primo messaggio\n", up + b"\n",
+                                    b'"""\n', b"riga uno\n", b"riga due\n", b'"""\n'], 3)
+    if first[:1] != ["ATTIVA=True"]:
+        return                      # Python senza readline: nulla da verificare qui
+    check("terminale: il messaggio digitato viene letto", first[1:2] == ["LETTO='primo messaggio'"], str(first))
+    check("terminale: la freccia in su richiama il messaggio precedente",
+          first[2:3] == ["LETTO='primo messaggio'"], str(first))
+    check("terminale: il blocco tra tre virgolette restituisce le righe unite",
+          first[3:4] == ["LETTO='riga uno\\nriga due'"], str(first))
+    second = terminal_session(hist, [up + b"\n"], 1)
+    check("terminale: un processo NUOVO ritrova la cronologia di quello precedente",
+          second == ["ATTIVA=True", "LETTO='primo messaggio'"], str(second))
+    check("terminale: niente doppioni consecutivi né blocchi nel file di cronologia",
+          hist.read_text(encoding="utf-8").splitlines() == ["primo messaggio"], hist.read_text(encoding="utf-8"))
+    # Lo stesso su un terminale che NON sa rappresentare il prompt (locale ASCII):
+    # prima il `▶` passato a input() faceva cadere il REPL al primo messaggio.
+    plain = terminal_session(Path(_tf.mkdtemp(prefix="flair_hist_")) / "history",
+                             [b"ciao\n", b'"""\n', b"uno\n", b"due\n", b'"""\n'], 2, encoding="ascii")
+    check("terminale: con codifica ASCII il REPL legge messaggi e blocchi senza cadere",
+          plain == ["ATTIVA=True", "LETTO='ciao'", "LETTO='uno\\ndue'"], str(plain))
+    check("terminale: il file di cronologia è leggibile solo dal proprietario",
+          (hist.stat().st_mode & 0o777) == 0o600, oct(hist.stat().st_mode & 0o777))
+
+
+def test_gate_hooks_and_events():
+    """1. REGRESSIONE: una regola NEGA su un tool non distruttivo veniva aggirata se
+    il modello chiedeva due tool nello stesso passo — giravano in parallelo, per un
+    percorso che non passava dal controllo. Ora il controllo è uno solo (_gate).
+    2. Hook: comandi dell'utente eseguiti prima e dopo ogni tool e a fine turno.
+    3. --events: una riga JSON per ogni tool mentre il turno è in corso."""
+    import contextlib as _ctx
+    import io as _io
+    import json as _json
+    import os as _os
+    import sys as _sys
+    import tempfile as _tf
+
+    from flair import hooks as _hooks
+    from flair.cli import CLI
+    from flair.core.agent import _DENIED_BY_RULE
+    from flair.permissions import Permissions, parse_rules
+    from flair.tools import jobs as _jobs
+
+    root = Path(_tf.mkdtemp(prefix="flair_gate_")).resolve()
+    cwd = _os.getcwd()
+    try:
+        (root / "a.py").write_text("SEGRETO_A = 1\n", encoding="utf-8")
+        (root / "b.py").write_text("SEGRETO_B = 2\n", encoding="utf-8")
+
+        def outputs(agent) -> list[str]:
+            return [m["content"] for m in agent.convo.messages if m.get("role") == "tool"]
+
+        def agent_with(script, **cfg_overrides):
+            cfg = cfg_for(root)
+            for k, v in cfg_overrides.items():
+                setattr(cfg, k, v)
+            agent = coding_agent.build(cfg, FakeProvider(script))
+            agent.run("lavora")
+            return agent
+
+        # ── 1. Il percorso parallelo passa dal controllo ─────────────────────
+        two_reads = [LLMResponse(tool_calls=[tc("read_file", path="a.py"), tc("read_file", path="b.py")]),
+                     LLMResponse(content="ok")]
+        outs = outputs(agent_with(list(two_reads), permissions=Permissions(deny=parse_rules("read_file"))))
+        check("gate: NEGA regge anche con due tool nello stesso passo (percorso parallelo)",
+              outs == [_DENIED_BY_RULE.format(name="read_file")] * 2, str([o[:50] for o in outs]))
+        check("gate: nessun contenuto negato è arrivato al modello",
+              not any("SEGRETO" in o for o in outs))
+        mixed = [LLMResponse(tool_calls=[tc("read_file", path="a.py"), tc("list_directory", path=".")]),
+                 LLMResponse(content="ok")]
+        outs = outputs(agent_with(mixed, permissions=Permissions(deny=parse_rules("read_file(a.py)"))))
+        check("gate: nello stesso passo il tool negato è rifiutato e quello lecito gira, in ordine",
+              "permission rule denies" in outs[0] and "b.py" in outs[1], str([o[:40] for o in outs]))
+        check("gate: senza regole il percorso parallelo funziona come prima",
+              [("SEGRETO_A" in o, "SEGRETO_B" in o) for o in outputs(agent_with(list(two_reads)))]
+              == [(True, False), (False, True)])
+
+        # ── 2. Hook ──────────────────────────────────────────────────────────
+        seen = root / "seen.jsonl"
+        recorder = root / "hook.py"
+        recorder.write_text(
+            "import json, sys\n"
+            "event = json.load(sys.stdin)\n"
+            f"open({str(seen)!r}, 'a', encoding='utf-8').write(json.dumps(event) + '\\n')\n"
+            "if event['event'] == 'pre_tool' and event['args'].get('path') == 'b.py':\n"
+            "    print('b.py is off limits today')\n"
+            "    sys.exit(2)\n", encoding="utf-8")
+        hook = f'"{_sys.executable}" "{recorder}"'
+
+        def events() -> list[dict]:
+            lines = seen.read_text(encoding="utf-8").splitlines() if seen.exists() else []
+            return [_json.loads(ln) for ln in lines]
+
+        # run_bounded consegna il testo su stdin (ed è così che l'hook riceve l'evento).
+        echoed = _jobs.run_bounded(f'"{_sys.executable}" -c "import sys; print(sys.stdin.read().upper())"',
+                                   shell=True, timeout=20, cwd=None, input="evento")
+        check("hook: run_bounded consegna il testo su stdin", echoed.stdout.strip() == "EVENTO", echoed.stdout)
+
+        agent = agent_with(list(two_reads), hook_pre_tool=hook, hook_post_tool=hook)
+        outs = outputs(agent)
+        check("hook: exit code 2 blocca la chiamata, col motivo consegnato al modello",
+              outs[1].startswith("⚠️ 'read_file' was not run: a hook blocked it.")
+              and "b.py is off limits today" in outs[1], outs[1][:110])
+        check("hook: le altre chiamate girano normalmente", "SEGRETO_A" in outs[0] and "SEGRETO_B" not in outs[1])
+        ev = events()
+        pre = [e for e in ev if e["event"] == "pre_tool"]
+        post = [e for e in ev if e["event"] == "post_tool"]
+        check("hook: il pre-tool riceve tool e argomenti in JSON, per ogni chiamata",
+              [(e["tool"], e["args"].get("path")) for e in pre] == [("read_file", "a.py"), ("read_file", "b.py")],
+              str(pre))
+        check("hook: il post-tool arriva SOLO per ciò che è stato eseguito, con esito e output",
+              len(post) == 1 and post[0]["args"]["path"] == "a.py" and post[0]["ok"] is True
+              and "SEGRETO_A" in post[0]["output"], str(post)[:160])
+
+        # Un hook guasto non ferma né blocca il lavoro.
+        slow = root / "slow.py"
+        slow.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+        real_timeout = _hooks._TIMEOUT
+        _hooks._TIMEOUT = 1
+        try:
+            broken_cases = (("che esce con errore", f'"{_sys.executable}" -c "import sys; sys.exit(1)"'),
+                            ("inesistente", "flair-comando-che-non-esiste-xyz"),
+                            ("che non termina", f'"{_sys.executable}" "{slow}"'))
+            for label, cmd in broken_cases:
+                outs = outputs(agent_with([LLMResponse(tool_calls=[tc("read_file", path="a.py")]),
+                                           LLMResponse(content="ok")], hook_pre_tool=cmd))
+                check(f"hook: un hook {label} non blocca il tool", "SEGRETO_A" in outs[0], outs[0][:80])
+        finally:
+            _hooks._TIMEOUT = real_timeout
+
+        # Senza hook configurati non parte nessun processo.
+        calls: list[str] = []
+        real_run = _hooks._run
+        _hooks._run = lambda command, event, cfg: calls.append(command)
+        try:
+            agent_with(list(two_reads))
+        finally:
+            _hooks._run = real_run
+        check("hook: non configurati → nessun processo avviato", calls == [])
+
+        # Fine turno, dal CLI (REPL e one-shot passano dallo stesso punto).
+        seen.unlink()
+        cfg = cfg_for(root)
+        cfg.hook_stop = hook
+        cli = CLI(cfg)
+        prov = FakeProvider([LLMResponse(tool_calls=[tc("read_file", path="a.py")]), LLMResponse(content="ecco fatto")])
+        for a in cli.agents.values():
+            a.provider = prov
+        cli.provider = prov
+        cli.output_mode = "json"
+        buf = _io.StringIO()
+        with _ctx.redirect_stdout(buf):
+            cli.run_once("leggi a.py", agent_key="coding")
+        stops = [e for e in events() if e["event"] == "stop"]
+        plain = [_json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
+        check("hook: a fine turno arriva l'esito, con gli stessi passi dell'uscita JSON e la risposta",
+              len(stops) == 1 and stops[0]["stopped_reason"] == "done" and stops[0]["steps"] == plain[0]["steps"]
+              and stops[0]["response"] == "ecco fatto" and stops[0]["agent"] == "coding", str(stops))
+        check("eventi: senza --events l'uscita JSON resta UN solo oggetto, senza «type»",
+              len(plain) == 1 and "type" not in plain[0] and plain[0]["ok"] is True, str(plain)[:120])
+
+        # ── 3. --events ──────────────────────────────────────────────────────
+        cli2 = CLI(cfg_for(root))
+        prov2 = FakeProvider([LLMResponse(tool_calls=[tc("read_file", path="a.py")]), LLMResponse(content="ecco fatto")])
+        for a in cli2.agents.values():
+            a.provider = prov2
+        cli2.provider = prov2
+        cli2.output_mode, cli2.emit_events = "json", True
+        buf2 = _io.StringIO()
+        with _ctx.redirect_stdout(buf2):
+            code = cli2.run_once("leggi a.py", agent_key="coding")
+        lines = [_json.loads(ln) for ln in buf2.getvalue().splitlines() if ln.strip()]
+        check("eventi: una riga per l'avvio del tool, una per l'esito, poi il risultato",
+              [ln["type"] for ln in lines] == ["tool_start", "tool_result", "result"], str([ln.get("type") for ln in lines]))
+        check("eventi: l'avvio porta nome e argomenti, l'esito porta ok e output",
+              lines[0]["name"] == "read_file" and lines[0]["args"] == {"path": "a.py"}
+              and lines[1]["ok"] is True and "SEGRETO_A" in lines[1]["output"], str(lines[:2])[:160])
+        check("eventi: l'ultima riga è lo stesso oggetto di --json, marcato «result»",
+              lines[-1]["ok"] is True and lines[-1]["response"] == "ecco fatto"
+              and {k: v for k, v in lines[-1].items() if k != "type"}.keys() == plain[0].keys() and code == 0)
+    finally:
+        _os.chdir(cwd)
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def test_permission_rules():
     """Regole di permesso (flair/permissions.py). Prima la scelta era binaria —
     approvare tutto o niente — e un'esecuzione senza umano si fermava al primo tool
@@ -8254,6 +8583,8 @@ def main():
     test_tool_schema_contract()
     test_background_jobs()
     test_readme_in_sync()
+    test_line_input()
+    test_gate_hooks_and_events()
     test_permission_rules()
     test_reasoning_preserved_for_local()
     test_interrupt_keeps_prefix()

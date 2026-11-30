@@ -149,7 +149,7 @@ def _group_kwargs() -> dict:
 
 
 def run_bounded(args, *, shell: bool, timeout: float, cwd: str | None,
-                grace: float = 1.0) -> subprocess.CompletedProcess:
+                grace: float = 1.0, input: str | None = None) -> subprocess.CompletedProcess:  # noqa: A002
     """Esegue e ATTENDE un processo con le garanzie dei job in background — per i
     comandi sincroni (run_command, script PowerShell, controllo dopo l'edit), che
     prima usavano `subprocess.run` e ne ereditavano due difetti, verificati:
@@ -181,11 +181,14 @@ def run_bounded(args, *, shell: bool, timeout: float, cwd: str | None,
     # in background quel distacco è voluto (_group_kwargs), per un comando in primo
     # piano no: qui il comportamento della console resta quello di sempre.
     group = {} if _IS_WINDOWS else _group_kwargs()
-    proc = subprocess.Popen(args, shell=shell, cwd=cwd, stdin=subprocess.DEVNULL,
+    # `input`: testo da consegnare su stdin (gli hook ricevono così il loro evento).
+    # Senza, stdin resta CHIUSO: un comando non deve mai leggere quello di flair.
+    proc = subprocess.Popen(args, shell=shell, cwd=cwd,
+                            stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, errors="replace", **group)
     try:
-        out, err = proc.communicate(timeout=timeout)
+        out, err = proc.communicate(input, timeout=timeout)
     except subprocess.TimeoutExpired:
         _terminate_tree(proc, grace)
         _drain(proc)

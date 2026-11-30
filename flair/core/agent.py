@@ -29,10 +29,11 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 
+from .. import hooks
 from ..llm import LLMProvider, LLMResponse, ToolCall, Usage, is_context_overflow
 from ..llm.base import side_requests
 from . import prune
-from .tool import ToolContext, ToolError, Toolset
+from .tool import Tool, ToolContext, ToolError, Toolset
 
 log = logging.getLogger(__name__)
 
@@ -1044,6 +1045,29 @@ class Agent:
                 return False
         return True
 
+    def _gate(self, t: Tool, name: str, args: dict) -> tuple[str | None, str | None]:
+        """Il controllo che precede OGNI esecuzione di un tool: ritorna il rifiuto da
+        consegnare al modello (o None) e il verdetto delle regole di permesso.
+
+        È un punto solo, chiamato sia dal percorso sequenziale sia da quello
+        parallelo. Quando stava soltanto nel primo, una regola NEGA su un tool non
+        distruttivo veniva aggirata: bastava che il modello chiedesse due tool nello
+        stesso passo perché girassero in parallelo, senza passare di qui."""
+        verdict = self.cfg.permissions.decide(name, args)
+        if verdict == "deny":
+            # NEGA vale per qualunque tool e vince su tutto, anche sull'approvazione
+            # automatica.
+            return _DENIED_BY_RULE.format(name=name), verdict
+        if t.destructive and getattr(self.ctx, "plan_mode", False):
+            # A prescindere da FLAIR_AUTO_APPROVE: in modalità piano non si chiede
+            # nemmeno conferma, perché non si esegue nulla.
+            return _PLAN_MODE_REFUSAL, verdict
+        if t.destructive and self.cfg.unattended and not self.cfg.auto_approve and verdict != "allow":
+            # Nessuno può confermare: si rifiuta e si prosegue, invece di fermare
+            # l'intera esecuzione alla prima domanda senza risposta.
+            return _UNATTENDED_REFUSAL.format(name=name), verdict
+        return hooks.pre_tool(self.cfg, name, args), verdict
+
     def _run_batch_parallel(self, tcs: list[ToolCall], recent: dict[str, int]) -> None:
         """Esegue in parallelo un batch di tool tutti non distruttivi e indipendenti.
         I worker fanno SOLO esecuzione pura (ctx isolato); TUTTO ciò che tocca stato
@@ -1061,8 +1085,10 @@ class Agent:
         for tc in tcs:
             if "_raw" in tc.arguments:
                 precomputed[tc.id] = self._raw_args_error(tc.name)
-            elif self.toolset.get(tc.name) is None:
+            elif (t := self.toolset.get(tc.name)) is None:
                 precomputed[tc.id] = f"❌ Unknown tool: {tc.name}"
+            elif (refusal := self._gate(t, tc.name, tc.arguments)[0]) is not None:
+                precomputed[tc.id] = refusal
             else:
                 if not self._loop_exempt(tc.name):
                     sig = self._sig(tc.name, tc.arguments)
@@ -1098,6 +1124,7 @@ class Agent:
             else:
                 out, ok, used = results[tc.id]
                 delegated = delegated + used
+                hooks.post_tool(self.cfg, tc.name, tc.arguments, out, ok)
             if self.on_result:
                 self.on_result(tc.name, out, ok)
             self.convo.messages.append({"role": "tool", "tool_call_id": tc.id, "content": out})
@@ -1131,21 +1158,7 @@ class Agent:
             sig = self._sig(name, args)
             recent[sig] = recent.get(sig, 0) + 1
 
-        # Regole di permesso: NEGA vale per qualunque tool e vince su tutto, anche
-        # sull'approvazione automatica; PERMETTI risparmia la conferma.
-        verdict = self.cfg.permissions.decide(name, args)
-        refusal = None
-        if verdict == "deny":
-            refusal = _DENIED_BY_RULE.format(name=name)
-        elif t.destructive and getattr(self.ctx, "plan_mode", False):
-            # Prima del gate e a prescindere da FLAIR_AUTO_APPROVE: in modalità piano
-            # non si chiede nemmeno conferma, perché non si esegue nulla.
-            refusal = _PLAN_MODE_REFUSAL
-        elif (t.destructive and self.cfg.unattended and not self.cfg.auto_approve
-              and verdict != "allow"):
-            # Nessuno può confermare: si rifiuta e si prosegue, invece di fermare
-            # l'intera esecuzione alla prima domanda senza risposta.
-            refusal = _UNATTENDED_REFUSAL.format(name=name)
+        refusal, verdict = self._gate(t, name, args)
         if refusal is not None:
             if self.on_result:
                 self.on_result(name, refusal, False)
@@ -1183,6 +1196,7 @@ class Agent:
             out, ok = f"❌ Error in {name}: {type(exc).__name__}: {exc}", False
             log.exception("Unexpected error in tool %s", name)
 
+        hooks.post_tool(self.cfg, name, args, out, ok)
         if self.on_result:
             self.on_result(name, out, ok)
         return out, ok

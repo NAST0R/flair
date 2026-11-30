@@ -27,7 +27,7 @@ from rich.status import Status
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, prompts
+from . import __version__, hooks, lineinput, prompts
 from .agents import coding as coding_agent
 from .agents import general as general_agent
 from .checkpoints import Checkpoints
@@ -252,6 +252,9 @@ class CLI:
         # "human" (REPL/default), "json" o "quiet": le ultime due sono per l'uso
         # non presidiato (-p) e silenziano l'output decorato su stdout.
         self.output_mode = "human"
+        # --events: oltre all'esito finale, una riga JSON per ogni tool mentre il
+        # turno è in corso (chi pilota flair può mostrare un avanzamento).
+        self.emit_events = False
 
         self.session = SessionStore(cfg.session_dir) if cfg.session_dir else SessionStore(Path.home() / ".flair" / "sessions")
         self.session_name: str | None = None
@@ -536,6 +539,8 @@ class CLI:
     def _on_tool(self, name: str, args: dict) -> None:
         # Raccogliamo sempre l'evento (serve a logger e a --json); stampiamo solo in human.
         self._turn_tools.append({"name": name, "args": {k: _short(v, 200) for k, v in args.items()}})
+        if self.emit_events:
+            self._emit_json({"type": "tool_start", **self._turn_tools[-1]})
         if self.output_mode != "human":
             return
         self._stop_thinking()
@@ -556,6 +561,8 @@ class CLI:
     def _on_result(self, name: str, output: str, ok: bool) -> None:
         if self._turn_tools:
             self._turn_tools[-1].update(ok=ok, output=_short(output, 300))
+        if self.emit_events:
+            self._emit_json({"type": "tool_result", "name": name, "ok": ok, "output": _short(output, 300)})
         if self.output_mode != "human":
             return
         self._newline_if_needed()
@@ -758,6 +765,10 @@ class CLI:
 
     def _emit_json(self, obj: dict) -> None:
         # Una sola riga JSON su stdout (JSONL-friendly), nient'altro in modalità json.
+        # Con --events ogni riga dichiara il proprio tipo: quella senza è l'esito
+        # finale, e diventa "result" — chi legge il flusso sa che è l'ultima.
+        if self.emit_events and "type" not in obj:
+            obj = {"type": "result", **obj}
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
@@ -913,6 +924,9 @@ class CLI:
             self._print_turn(result.usage, result.steps, result.stopped_reason)
             self._print_session()
         self._save_session()
+        hooks.stop(self.cfg, agent=agent_key, stopped_reason=result.stopped_reason, steps=result.steps,
+                   cost_usd=round(self.provider.estimate_cost(result.usage, self.cfg), 6),
+                   response=(result.content or "")[:4000])
         return result
 
     def _session_usage(self) -> Usage:
@@ -1494,15 +1508,19 @@ class CLI:
             ),
             border_style="cyan", padding=(1, 2),
         ))
-        self.console.print("[dim]/help for commands. Type a request (coding or general).[/dim]\n")
+        self.console.print('[dim]/help for commands. Type a request (coding or general); '
+                           'a line with just """ opens a multi-line block.[/dim]\n')
         self._announce_provider_profile()
         if self.convo.messages:
             # Sessione ripresa da --session/--continue: orienta subito.
             self._print_session_recap()
 
+        # Cronologia tra sessioni e modifica della riga, dove la libreria standard le
+        # offre (v. flair/lineinput.py). Solo qui: mai nelle esecuzioni non presidiate.
+        lineinput.enable_history(Path.home() / ".flair" / "history")
         while True:
             try:
-                line = self.console.input(self._prompt_markup()).strip()
+                line = lineinput.read_message(self.console, self._prompt_markup()).strip()
             except (EOFError, KeyboardInterrupt):
                 self.console.print("\n[dim]bye![/dim]")
                 self._shutdown_jobs()
@@ -1579,6 +1597,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-cost", dest="max_cost", type=float, default=None,
                     help="HARD session cost cap in USD: past it, the task stops")
     ap.add_argument("--json", action="store_true", help="with -p: emit a JSON object (for automation)")
+    ap.add_argument("--events", action="store_true",
+                    help="with -p: JSON lines as it happens (tool_start, tool_result), then the result")
     ap.add_argument("-q", "--quiet", action="store_true", help="with -p: print only the final answer")
     ap.add_argument("--no-stream", dest="no_stream", action="store_true", help="disable streaming")
     ap.add_argument("--log", help="folder to write the session log to (JSONL)")
@@ -1593,7 +1613,8 @@ def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
 
     # Modalità di output one-shot: json/quiet valgono solo con -p (la REPL resta human).
-    json_mode = bool(args.prompt is not None and args.json)
+    events = bool(args.prompt is not None and args.events)
+    json_mode = bool(args.prompt is not None and (args.json or events))
     quiet_mode = bool(args.prompt is not None and args.quiet and not args.json)
     headless = json_mode or quiet_mode
 
@@ -1609,7 +1630,8 @@ def main(argv: list[str] | None = None) -> int:
     except (RuntimeError, ValueError) as exc:
         if json_mode:
             sys.stdout.write(json.dumps(
-                {"ok": False, "stopped_reason": "config_error", "response": "", "error": str(exc)}) + "\n")
+                {**({"type": "result"} if events else {}),
+                 "ok": False, "stopped_reason": "config_error", "response": "", "error": str(exc)}) + "\n")
         else:
             console.print(f"[bold red]Invalid configuration:[/bold red] {exc}")
         return 1
@@ -1617,6 +1639,7 @@ def main(argv: list[str] | None = None) -> int:
     cli = CLI(cfg)
     if json_mode:
         cli.output_mode = "json"
+        cli.emit_events = events
     elif quiet_mode:
         cli.output_mode = "quiet"
 

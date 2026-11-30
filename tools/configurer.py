@@ -211,6 +211,17 @@ CATALOG: tuple[Field, ...] = (
           "than prose). false = static chars/4 estimate."),
 
     # ── TLS ──────────────────────────────────────────────────────────────────
+    Field("Hooks", "FLAIR_HOOK_PRE_TOOL", "str", None,
+          "Command run before every tool call. It receives the call as JSON on stdin "
+          "({\"event\": \"pre_tool\", \"tool\": ..., \"args\": ...}). Exit code 2 blocks the "
+          "call, and what the command prints is the reason given to the model; any other "
+          "outcome lets it run."),
+    Field("Hooks", "FLAIR_HOOK_POST_TOOL", "str", None,
+          "Command run after every tool that was executed, with the call, its outcome and "
+          "its output (truncated) as JSON on stdin. Observation only: for audit logs."),
+    Field("Hooks", "FLAIR_HOOK_STOP", "str", None,
+          "Command run at the end of every turn, with the outcome, the steps, the cost and "
+          "the answer (truncated) as JSON on stdin. Observation only: for notifications."),
     Field("TLS", "FLAIR_CA_BUNDLE", "path", None,
           "Private CA bundle (PEM) used to verify TLS for ANY provider endpoint: "
           "self-signed llama-server certificates or corporate TLS inspection. "

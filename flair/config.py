@@ -356,6 +356,10 @@ class Config:
     # fermare l'esecuzione alla prima conferma che nessuno può dare.
     permissions: Permissions = field(default_factory=Permissions)
     unattended: bool = False
+    # Hook: comandi eseguiti in punti fissi del ciclo (v. flair/hooks.py).
+    hook_pre_tool: str = ""
+    hook_post_tool: str = ""
+    hook_stop: str = ""
     max_cost: float = 0.0                   # tetto HARD di costo sessione (USD); 0 = nessun limite
 
     # Pricing (stima di costo, risolto dal modello veloce attivo)
@@ -548,6 +552,9 @@ def load_config() -> Config:
         read_only=_bool("FLAIR_READ_ONLY", False),
         permissions=Permissions(allow=_rules("FLAIR_ALLOW"), deny=_rules("FLAIR_DENY")),
         unattended=_bool("FLAIR_UNATTENDED", False),
+        hook_pre_tool=os.getenv("FLAIR_HOOK_PRE_TOOL", "").strip(),
+        hook_post_tool=os.getenv("FLAIR_HOOK_POST_TOOL", "").strip(),
+        hook_stop=os.getenv("FLAIR_HOOK_STOP", "").strip(),
         max_cost=_float("FLAIR_MAX_COST", 0.0),
     )
     # Prezzi: un'unica fonte di verità (modello attivo + override FLAIR_PRICE_*),

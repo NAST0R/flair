@@ -1,6 +1,6 @@
 # flair 3.0
 
-An **agentic** AI assistant with two sides — **advanced coding** and **general desktop automation** — on **DeepSeek**, **OpenAI** *or a local OpenAI-compatible server* (llama.cpp, vLLM, LM Studio), interchangeable. Runs on **Linux, macOS and Windows**.
+An **agentic** AI assistant that **writes code and works on your computer** — one agent with every tool, no modes to pick — on **DeepSeek**, **OpenAI** *or a local OpenAI-compatible server* (llama.cpp, vLLM, LM Studio), interchangeable. Runs on **Linux, macOS and Windows**.
 
 It is the professional rewrite of the original project: same idea (an LLM that uses tools to do real things), but with a clean, token-efficient and maintainable architecture.
 
@@ -14,7 +14,7 @@ The original project fell into loops and burned tokens (a single analysis consum
 |---|---|---|
 | Endless "name not found" loops | Indirection `analyze → guess name → read by name` | Direct tools: the model reads files instead of guessing their symbols |
 | `cache_hit = 0`, ~20k tokens re-sent every turn | Compression heuristics **mutated** already-sent messages, invalidating the prefix cache | **Append-only** history: the head never changes → cache active on both providers |
-| "Frankenstein" architecture (orchestrator + router + gates + budgets...) | Many patches fighting the model | **One** agentic engine, tools with co-located schema, minimal router |
+| "Frankenstein" architecture (orchestrator + router + gates + budgets...) | Many patches fighting the model | **One** agentic engine and **one** agent, tools with co-located schema |
 | Drift between dispatch and tool schemas | Two parallel lists to sync by hand | `Tool` = function **+** schema in the same place (`@tool`) |
 
 ---
@@ -41,12 +41,11 @@ flair/
 │   ├── tool.py          Tool, Toolset, ToolContext, ToolError, @tool
 │   ├── agent.py         Append-only agent loop + COMPACTION + anti-loop +
 │   │                    self-calibrating context accounting + mid-turn interjection
-│   ├── prune.py         Stage-0 pruning: superseded tool outputs and image attachments
-│   └── router.py        Agent selection: continuation stickiness + LLM (capped) + heuristic
+│   └── prune.py         Stage-0 pruning: superseded tool outputs and image attachments
 ├── tools/
 │   ├── fs.py            Filesystem helpers + resilient edit matcher (apply_edit)
-│   ├── coding.py        Coding tools (sandboxed to the project root)
-│   ├── system.py        Cross-platform desktop tools (whole machine)
+│   ├── coding.py        Files, search and commands: the core, always present
+│   ├── system.py        Machine info + the switchable desktop group
 │   ├── shell.py         Command execution (cmd/sh, PowerShell via temp file)
 │   ├── repomap.py       Codebase outline across ~two dozen languages
 │   ├── documents.py     Text extraction from DOCX/XLSX/PPTX/ODT/PDF
@@ -59,10 +58,10 @@ flair/
 │   ├── memory.py        `remember`: durable notes into the system prompt
 │   └── web.py           Web search + page fetch (Tavily / ddgs / DuckDuckGo)
 ├── agents/
-│   ├── coding.py        Builds the coding agent (+ project instructions, web tools)
-│   ├── general.py       Builds the general agent (+ desktop tools)
+│   ├── main.py          Builds THE agent: tool list and system prompt, fixed at startup
 │   └── explorer.py      Builds the read-only sub-agent used by `explore`
-├── prompts/             System prompts (.md) + project-instructions loader
+├── prompts/             System prompt (.md), its optional sections, working-directory
+│                        block and project-instructions loader
 ├── memory.py            Session memory (dedup, secret filtering, hard cap, sidecar)
 ├── checkpoints.py       Per-turn file snapshots behind /rewind and /diff
 ├── session_log.py       JSONL session log (per-turn usage, cost, provider/model)
@@ -75,12 +74,20 @@ tools/configurer.py      Standalone .env editor (stdlib + optional Tkinter), wit
 tests/                   Offline suite, eval harness, shared output helper
 ```
 
-**One engine, two agents.** `core/agent.py` is generic: it takes a *toolset* and a *prompt*. The two agents differ only in those — no duplicated logic.
+**One engine, one agent.** `core/agent.py` is generic: it takes a *toolset* and a *prompt*. `agents/main.py` assembles both once, at startup, and they stay the same for the whole session. There is no router and no mode to choose: a refactor, a file to find, a page to open are all requests to the same agent with the same tools. So a change of subject never replaces the system prompt or the tool list, and the **prefix cache holds across the whole conversation**. (Earlier versions had a coding agent and a general one, picked by a router at every turn: every switch sent the conversation again under a different system prompt, uncached, and a misrouted request left the agent without the tools it needed.)
 
-- **Coding agent** — `read_file`, `list_directory`, `glob`, `grep` (with optional context lines and a files-only mode), `repo_map`, `edit_file`, `multi_edit`, `write_file`, `move_path`, `run_command`, `run_background` / `job` (long commands that must not block the turn), `view_image` (on vision-capable endpoints), `explore`, `plan`, `remember` / `forget`, plus read-only `web_search` / `web_fetch` for information that lives online (library docs, API signatures, error messages). File tools are **sandboxed** to the project root (`--root`): it cannot escape it.
-- **General agent** — `open_url`, `open_path`, `open_application`, `search_files`, `list_directory`, `read_file`, `write_file`, `edit_file`, `run_command`, `run_powershell`, `run_background` / `job`, `view_image`, `system_info`, `get_datetime`, `clipboard_get/set`, `remember` / `forget`, `web_search`, `web_fetch`. Operates on the **whole machine** (that is its purpose: "open the browser", "find a song", "write a report to disk"). It can also **converse**: if no tool is needed, it just answers.
+- **Files and search** — `read_file` (also DOCX/XLSX/PPTX/ODT/PDF), `list_directory`, `glob`, `grep` (with optional context lines and a files-only mode), `repo_map`, `view_image` (on vision-capable endpoints).
+- **Changes** — `edit_file`, `multi_edit`, `write_file`, `move_path`.
+- **Commands** — `run_command`, `run_powershell` (only where PowerShell is installed), `run_background` / `job` (long commands that must not block the turn).
+- **Desktop** — `open_url`, `open_path`, `open_application`, `search_files`, `clipboard_get/set`. One switch removes the whole group: `FLAIR_DESKTOP_TOOLS=false` (a server without a desktop, a shorter tool list).
+- **Machine** — `system_info`, `get_datetime`.
+- **Web** — `web_search`, `web_fetch`.
+- **Working method** — `explore`, `plan`, `remember` / `forget`.
+Everything is on by default. What is optional is decided once, at startup: a tool that is switched off is not in the list sent to the model, and the part of the prompt that explains it is not there either — the agent is never told about something it cannot use. `/tools` shows the list for the current session and names what is not in it. The agent can also just **converse**: if no tool is needed, it answers.
 
-For complex/multi-line PowerShell on Windows, the agent uses `run_powershell`: the script is written to a temporary file, executed with `-File`, and the temp file is **always removed** (success, error, or timeout) — no escaping headaches, no leftovers. Multi-line commands sent through `run_command` are routed the same way internally, instead of through cmd.exe (which breaks on embedded newlines).
+**Where it reads and where it writes.** A path is relative to the working directory (`--root`, by default the folder you start flair in), absolute, or `~`. **Reading works anywhere** on the computer. **Changes made with the editing tools** (`write_file`, `edit_file`, `multi_edit`, `move_path`) **stay inside the working directory**; `FLAIR_CONFINE_WRITES=false` lifts the limit. In the other direction, `FLAIR_CONFINE_READS=true` keeps the reading tools inside the working directory as well — for unattended runs where the agent should work on the folder it is given and not look around the machine. Both are guard rails against slips — a wrong path that would overwrite something elsewhere — not a security boundary: a shell command can read and write wherever your user can. The real limits are the approval gate, the permission rules and `--read-only`, described below. The agent is told what holds, in its system prompt, and a refused call says which setting lifts the limit.
+
+Where PowerShell is installed (`powershell` on Windows, `pwsh` elsewhere) the agent has `run_powershell`: the script is written to a temporary file, executed with `-File`, and the temp file is **always removed** (success, error, or timeout) — no escaping headaches, no leftovers. Where it is not installed the tool does not exist. On Windows, multi-line commands sent through `run_command` are routed the same way internally, instead of through cmd.exe (which breaks on embedded newlines).
 
 **Safety.** Destructive tools (`edit_file`, `multi_edit`, `write_file`, `move_path`, `run_command`, `run_powershell`, `run_background`) ask for confirmation interactively, with a **diff preview**. `--yes` / `FLAIR_AUTO_APPROVE=true` disables it.
 
@@ -95,7 +102,7 @@ Requires Python ≥ 3.10.
 ```bash
 cd Flair
 pip install -e .
-# optional extras for the general agent (detailed RAM/CPU, portable clipboard):
+# optional extras (detailed RAM/CPU in system_info, portable clipboard):
 pip install -e ".[extras]"
 ```
 
@@ -130,7 +137,10 @@ LOCAL_MODEL=qwen3.6-27b            # display name; llama-server ignores it
 # With a 64K server context, align flair: FLAIR_CONTEXT_WINDOW=60000
 # FLAIR_CA_BUNDLE=C:\certs\ca.pem  # PEM trusted for TLS (self-signed HTTPS endpoints)
 
-FLAIR_ROOT=.                       # working root for the coding agent
+FLAIR_ROOT=.                       # working directory (same as --root)
+FLAIR_CONFINE_WRITES=true          # file changes stay inside it
+FLAIR_CONFINE_READS=false          # true = reading stays inside it too (unattended runs)
+FLAIR_DESKTOP_TOOLS=true           # open_url, open_path, open_application, search_files, clipboard
 FLAIR_AUTO_APPROVE=false           # confirmation for destructive tools
 ```
 
@@ -139,8 +149,10 @@ reference, this is only the minimum to get started. The families it covers:
 generation and loop caps, context management (window, compaction ratio, stage-0 pruning
 hysteresis, estimate calibration, `FLAIR_CTX_WARN`), **vision** (per-slot flags, image
 downscaling, token estimate), **background jobs** (`FLAIR_BG_*`: concurrency, output buffer,
-wait cap, grace periods, lifetime, retention of finished jobs), filesystem and tool output
-caps, web search, sessions and memory, safety (`FLAIR_AUTO_APPROVE`, `FLAIR_READ_ONLY`,
+wait cap, grace periods, lifetime, retention of finished jobs), the working directory with
+its perimeter and the desktop tool group (`FLAIR_CONFINE_WRITES`, `FLAIR_CONFINE_READS`,
+`FLAIR_DESKTOP_TOOLS`),
+tool output caps, web search, sessions and memory, safety (`FLAIR_AUTO_APPROVE`, `FLAIR_READ_ONLY`,
 `FLAIR_MAX_COST`), TLS (`FLAIR_CA_BUNDLE`) and cost estimation (per-model table, plus
 `FLAIR_PRICE_*` / `_PEAK` / `_THINK` overrides).
 
@@ -162,7 +174,7 @@ caps, web search, sessions and memory, safety (`FLAIR_AUTO_APPROVE`, `FLAIR_READ
 ### Interactive (REPL)
 
 ```bash
-flair                          # auto-routes between coding and general
+flair                          # works in the current folder
 flair --provider openai
 flair --root ~/projects/my-repo
 ```
@@ -171,15 +183,12 @@ REPL commands:
 
 | Command | Effect |
 |---|---|
-| `/code <task>` | force the coding agent |
-| `/do <task>` | force the general agent |
 | `/think <task>` | first step with the thinking model |
-| `/agent` | show the current (sticky) agent |
-| `/tools` | list the active agent's tools |
-| `/provider [name]` | show or switch provider (deepseek\|openai) |
+| `/tools` | list the tools available in this session |
+| `/provider [name]` | show or switch provider (deepseek\|openai\|local) |
 | `/model <name>` | switch the fast model at runtime |
 | `/think-model <name>` | switch the thinking model at runtime |
-| `/compact` | compact the active agent's context now |
+| `/compact` | compact the context now |
 | `/plan [on\|off]` | plan mode: the agent describes the changes without making them |
 | `/permissions` | the permission rules in force for this session |
 | `/context` | what is filling the context, by category |
@@ -192,8 +201,8 @@ REPL commands:
 | `/sessions` | list saved sessions |
 | `/memory [clear\|forget <n>]` | show the session memory, clear it, or forget one note |
 | `/remember <note>` | jot a durable note into session memory yourself |
-| `/reset` | reset the shared conversation |
-| `/root <path>` | change the working folder (coding + general; reloads instructions) |
+| `/reset` | reset the conversation |
+| `/root <path>` | change the working folder (reloads the project instructions) |
 | `/img <path> [prompt]` | attach an image to the turn (vision endpoints only) |
 | `/jobs [stop <id>]` | background jobs still running (or stop one) |
 | `/help` | this help |
@@ -207,7 +216,7 @@ rejected with a suggestion instead of being sent to the model as a task.
 ```bash
 flair -p "open youtube for me"
 flair -p "find the mp3 files in Music"
-flair --agent coding -p "explain how authentication works" --root ~/app
+flair -p "explain how authentication works" --root ~/app
 flair --think -p "refactor the parsing module to reduce complexity"
 flair --yes -p "run the tests and fix the errors"        # no confirmations
 flair --no-stream -p "..."                                # disable streaming
@@ -234,10 +243,10 @@ flair -p "summarize today's changes under ./src" \
 echo "audit the auth module" | flair -p - --read-only --quiet   # task from stdin
 ```
 
-- **`--json`** prints exactly one JSON object on stdout (and nothing else): `ok`, `agent`, `stopped_reason`, `response`, `steps`, `truncated`, `usage`, `cost_usd`, `tools`, `files_changed`. On error or interruption it still emits a JSON object, so the contract is reliable. Human-oriented notes go to stderr.
+- **`--json`** prints exactly one JSON object on stdout (and nothing else): `ok`, `stopped_reason`, `response`, `steps`, `truncated`, `usage`, `cost_usd`, `tools`, `files_changed`. On error or interruption it still emits a JSON object, so the contract is reliable. Human-oriented notes go to stderr.
 - **Exit codes** reflect the outcome, not just success: `0` done, `2` max-steps, `3` loop, `4` stopped (something needed approval, or was interrupted), `5` budget exceeded, `1` error, `130` interrupted. A scheduler can branch on these.
-- **`--read-only`** disables every destructive tool (write / edit / `run_command` / `run_powershell`) in both agents — the agent can read, search, browse and reason, but cannot change anything. It also drops the tools that *act* on the machine without writing: launching an application, opening a file or a URL, setting the clipboard. Ideal for monitoring, reporting and audit jobs. (`FLAIR_READ_ONLY=true`.)
-- **Permission rules** sit between "approve everything" and "read-only". A rule is a tool name, or `tool(pattern)` where `*` is a wildcard matched against the command (for tools that run one) or the path (for tools that act on a file). **`--allow RULE`** lets a call run without asking, **`--deny RULE`** forbids it — deny wins over allow and holds even with `--yes`. Both are repeatable and add to `FLAIR_ALLOW` / `FLAIR_DENY`. The rules are enforced by Flair when a tool is about to run, not by the model, and the tool list sent to the model does not change — so the prefix cache is untouched. An allow pattern never covers a command that chains, pipes or redirects: `git status; rm -rf x` does not pass for `run_command(git status*)`. Rules come only from Flair's own configuration or the command line: a cloned project cannot grant itself permissions. `/permissions` shows the ones in force.
+- **`--read-only`** disables every destructive tool (write / edit / move / `run_command` / `run_powershell` / background jobs) — the agent can read, search, browse and reason, but cannot change anything. It also drops the tools that *act* on the machine without writing: launching an application, opening a file or a URL, setting the clipboard. Ideal for monitoring, reporting and audit jobs. (`FLAIR_READ_ONLY=true`.)
+- **Permission rules** sit between "approve everything" and "read-only". A rule is a tool name, or `tool(pattern)` where `*` is a wildcard matched against the command (for tools that run one) or the path (for tools that act on a file). A path stands for the file it designates — relative to the working directory when the file is inside it, absolute otherwise — whatever way the model wrote it: a deny on `edit_file(secrets/*)` also stops the absolute path of the same file, and an allow on `docs/*` does not follow a link that leads out of `docs`. **`--allow RULE`** lets a call run without asking, **`--deny RULE`** forbids it — deny wins over allow and holds even with `--yes`. Both are repeatable and add to `FLAIR_ALLOW` / `FLAIR_DENY`. The rules are enforced by Flair when a tool is about to run, not by the model, and the tool list sent to the model does not change — so the prefix cache is untouched. An allow pattern never covers a command that chains, pipes or redirects: `git status; rm -rf x` does not pass for `run_command(git status*)`. Rules come only from Flair's own configuration or the command line: a cloned project cannot grant itself permissions. `/permissions` shows the ones in force.
 - **`--unattended`** is for runs where nobody can answer a confirmation: a call that no allow rule covers is refused — the agent is told, goes on and reports what it could not do — instead of stopping the whole run at the first question. (`FLAIR_UNATTENDED=true`.) Typical combination: `--unattended --allow "run_command(git status*)" --deny web_fetch`.
 - **`--max-cost <usd>`** is a hard ceiling on the **session** cost: when the cumulative spend reaches it, the run stops (`stopped_reason: "budget"`) before the next paid call — no surprise bills. (`FLAIR_MAX_COST`.) Combined with the existing `--max-steps` (60 by default), runaway loops are bounded both ways.
 - **`--events`** is `--json` with progress: one JSON line per tool as it happens — `{"type": "tool_start", "name": …, "args": …}` and `{"type": "tool_result", "name": …, "ok": …, "output": …}` — and at the end the same object `--json` emits, marked `"type": "result"`. Whatever drives Flair can show what the agent is doing instead of waiting in silence.
@@ -254,17 +263,17 @@ For unattended runs prefer **stateless** invocations (no `--session`): two sched
 
 **Parallel tool execution.** When the model requests several tools in one turn and they are **all read-only** (reads, searches, `repo_map`, `web_fetch`/`web_search`, `explore`), Flair runs them concurrently instead of one after another — a real latency win when the batch is I/O-bound (e.g. five 200 ms fetches finish in ~200 ms, not ~1 s). Safety is preserved by construction: batches containing any **destructive** tool (write / edit / `run_command`), or a single tool, stay strictly sequential, so the approval gate and write-ordering are never raced. The output is identical to sequential execution — same results, appended in the original tool-call order — only faster; workers run pure tool logic with an isolated context (no shared state, no interleaved output, exact usage accounting). Disable with `FLAIR_PARALLEL_TOOLS=false`; cap the worker count with `FLAIR_PARALLEL_TOOLS_MAX`.
 
-**Session persistence.** Close Flair and pick up exactly where you left off. `--session <name>` uses (or creates) a named session that auto-saves after every turn; `--continue` resumes the most recent one. In the REPL, `/save`, `/load`, and `/sessions` manage them by hand. A session stores the full conversation of **both** agents plus cumulative usage, as JSON under `FLAIR_SESSION_DIR` (default `~/.flair/sessions`). Writes are **atomic** (temp file + rename), so a crash mid-write or two concurrent runs never leave a truncated file. Secrets are never saved — only chat messages.
+**Session persistence.** Close Flair and pick up exactly where you left off. `--session <name>` uses (or creates) a named session that auto-saves after every turn; `--continue` resumes the most recent one. In the REPL, `/save`, `/load`, and `/sessions` manage them by hand. A session stores the full conversation plus cumulative usage, as JSON under `FLAIR_SESSION_DIR` (default `~/.flair/sessions`). Writes are **atomic** (temp file + rename), so a crash mid-write or two concurrent runs never leave a truncated file. Secrets are never saved — only chat messages.
 
 **Session memory.** Durable facts, orthogonal to the conversation: the agent jots down non-obvious, long-lived knowledge (the project's test command, conventions, constraints, user preferences) with the `remember` tool — one concise line per note. Notes live in the **system prompt** next to the project instructions, i.e. in the stable, **cached** prefix: after the first call they cost cache-hit prices, and an empty memory injects nothing at all. Because compaction and pruning only ever touch the message history, memory is **lossless by construction** — a fact survives any number of compactions verbatim, and `/reset` keeps it too. Notes follow the session: `/save` persists them as a human-editable sidecar (`<name>.memory.md`) next to the session JSON, `/load` restores them. Guardrails are deterministic (no LLM calls): duplicate notes are refused, obvious credential patterns are rejected, and a **hard cap** (`FLAIR_MEMORY_MAX_CHARS`, ~1k tokens by default) refuses further notes instead of silently evicting — pruning is the user's call via `/memory` (list) and `/memory clear`, or by editing the sidecar. Disable everything with `FLAIR_MEMORY=false` (the tool is not even registered).
 
 **Runtime switching.** Change provider or model mid-conversation without restarting: `/provider openai`, `/model <name>`, `/think-model <name>`. Histories are preserved; pricing re-aligns automatically.
 
-**Context counter + manual compaction.** The estimated context travels with the output you already see: appended to every tool line, in the reasoning spinner and in the REPL prompt (`45k/65k`), and summarized after each turn (`context · coding: 68% of the compaction threshold (45k/65k, window 80k)`). The reference is the **compaction threshold**, not the window — with a 0.82 ratio on 80K, compaction starts at 65K, and showing 80K would make an imminent limit look far away. Past `FLAIR_CTX_WARN` (85% of the threshold by default, 0 disables it) Flair says so once per turn, in time to interrupt and ask for a summary yourself before the automatic compaction — which on a local model can take minutes. `/compact` compacts on demand.
+**Context counter + manual compaction.** The estimated context travels with the output you already see: appended to every tool line, in the reasoning spinner and in the REPL prompt (`45k/65k`), and summarized after each turn (`context · 68% of the compaction threshold (45k/65k, window 80k)`). The reference is the **compaction threshold**, not the window — with a 0.82 ratio on 80K, compaction starts at 65K, and showing 80K would make an imminent limit look far away. Past `FLAIR_CTX_WARN` (85% of the threshold by default, 0 disables it) Flair says so once per turn, in time to interrupt and ask for a summary yourself before the automatic compaction — which on a local model can take minutes. `/compact` compacts on demand.
 
-**Codebase map.** `repo_map` returns a compact outline of the project — for every source file, its top-level definitions (functions, classes and signatures) — in a single call. The model uses it to orient itself cheaply instead of issuing many `list_directory`/`grep`/`read_file` calls, which both **lowers token usage** on real repositories and improves navigation. It is always generated fresh from the current files (never stale), confined to the project root, and size-capped. Python is parsed with `ast` (accurate); around twenty other languages — JS/TS, Go, Rust, Java, C#, C/C++, Ruby, PHP, Swift, Kotlin, Scala, shell, Lua, Dart, Elixir, and more — are covered with per-language patterns, so it works on virtually any codebase.
+**Codebase map.** `repo_map` returns a compact outline of the project — for every source file, its top-level definitions (functions, classes and signatures) — in a single call. The model uses it to orient itself cheaply instead of issuing many `list_directory`/`grep`/`read_file` calls, which both **lowers token usage** on real repositories and improves navigation. It is always generated fresh from the current files (never stale) and size-capped. Python is parsed with `ast` (accurate); around twenty other languages — JS/TS, Go, Rust, Java, C#, C/C++, Ruby, PHP, Swift, Kotlin, Scala, shell, Lua, Dart, Elixir, and more — are covered with per-language patterns, so it works on virtually any codebase.
 
-**Read-only explorer sub-agent.** `explore` delegates a research question ("where and how is X implemented?", "which files handle Y?") to a **sub-agent with its own isolated context** and a **read-only** toolset (`repo_map`, `list_directory`, `glob`, `grep`, `read_file`, `view_image`, plus web — no background jobs: the registry belongs to the parent). The sub-agent does the heavy reading in its own conversation and returns only a concise synthesis, so the parent agent's context stays lean — **lowering token usage** on large tasks while adding a focused-investigation capability. It is safe by construction: it cannot edit files or run commands, it cannot recurse (it does not have `explore` itself), it is bounded by `FLAIR_EXPLORER_MAX_STEPS`, and it is confined to the project root. Its token usage is rolled into the session total, so cost stays accurate. If the model never calls it, behaviour is unchanged.
+**Read-only explorer sub-agent.** `explore` delegates a research question ("where and how is X implemented?", "which files handle Y?") to a **sub-agent with its own isolated context** and a **read-only** toolset (`repo_map`, `list_directory`, `glob`, `grep`, `read_file`, `view_image`, plus web — no background jobs: the registry belongs to the parent). The sub-agent does the heavy reading in its own conversation and returns only a concise synthesis, so the parent agent's context stays lean — **lowering token usage** on large tasks while adding a focused-investigation capability. It is safe by construction: it cannot edit files or run commands, it cannot recurse (it does not have `explore` itself) and it is bounded by `FLAIR_EXPLORER_MAX_STEPS`. Its token usage is rolled into the session total, so cost stays accurate. If the model never calls it, behaviour is unchanged.
 
 **Explicit plan (`plan`).** For multi-step tasks the model opens with a short, structured TODO list and rewrites it as it goes (`da_fare` / `in_corso` / `fatto`). A visible plan is the standard countermeasure to *flailing* — the real token killer, where a task takes 25 steps instead of 12 — and improves reliability on long tasks. The tool is stateless (each call rewrites the full list), tolerant of model quirks (plain strings, English statuses, JSON-string arrays), capped in size, and shown in full in the CLI. The compaction summarizer is instructed to preserve the current plan and step states.
 
@@ -274,13 +283,13 @@ For unattended runs prefer **stateless** invocations (no `--session`): two sched
 
 **Document reading.** `read_file` also extracts the text of the most common document formats — **DOCX, XLSX, PPTX, ODT** (pure stdlib: they are ZIP+XML) and **PDF** via **pypdf** (a light, pure-Python dependency with no transitive packages — PDF is a minefield of edge cases and reinventing it is not worth it). A quality gate still refuses scanned/image-only or unreliable extractions, and encrypted PDFs, with an honest, actionable message instead of feeding garbage to the model; any unexpected extractor failure degrades to a clean tool error, never a stack trace. Extraction feeds the standard `read_file` pipeline, so paging (`offset`/`limit`), the honest header (which declares the format) and the continuation hint work unchanged. Text **edits on document files are refused** with an explanation — they would corrupt the binary.
 
-**File creation.** `write_file` creates whole files and intermediate folders; `edit_file` makes targeted changes. The coding agent can therefore both **create** and **modify**.
+**File creation.** `write_file` creates whole files and intermediate folders; `edit_file` makes targeted changes. The agent can therefore both **create** and **modify**.
 
 **Diff preview + "always allow".** Before every destructive operation (when confirmations are on) Flair shows a **colored diff** of what will change (for `edit_file`/`write_file`) or the command (`run_command`). At the `[y]es / [n]o / [a]lways / [s]top` prompt, `a` stops asking **for that tool** for the rest of the session (so a long run of commands isn't interrupted at every step), and `s` **stops the whole agentic flow** and returns control to you — the interruption is recorded in the conversation, so the agent knows exactly where it was stopped and can pick up from there on your next message. You can also answer with a sentence («no, use port 8080»): the decision *and* your message reach the model as the tool result (see *Talk to the agent while it works*). If an `edit_file` match would fail, the preview says so up front instead of showing an empty diff.
 
-**Project instructions.** If the root contains an `AGENTS.md` (or `FLAIR.md`, `CLAUDE.md`, `.flair.md`) file, its content is loaded into the coding agent's prompt: conventions, build/test commands, constraints. `/root` reloads it on the fly.
+**Project instructions.** If the root contains an `AGENTS.md` (or `FLAIR.md`, `CLAUDE.md`, `.flair.md`) file, its content is loaded into the agent's prompt: conventions, build/test commands, constraints. `/root` reloads it on the fly.
 
-**Web search & fetch (both agents).** The `web_search` tool works out of the box: the **`ddgs`** metasearch library is a bundled dependency, so key-free web search is available right after `pip install -e .` (it handles search engines' anti-bot protections — the most reliable key-free option). If `TAVILY_API_KEY` is set, Tavily is used first (most reliable overall). The tool also falls back to a best-effort DuckDuckGo scrape and the Instant Answer JSON API. Keyless engines can occasionally rate-limit automated requests; if a search returns empty, retry after a few seconds or set a Tavily key. The companion `web_fetch` tool downloads a page and returns its readable text, so the agent can actually **read** a result, not just list it. The general agent uses these for everyday lookups; the coding agent uses them to fill gaps it cannot infer from the project's files (treating the codebase as the source of truth). On error both return a clear message — never an exception.
+**Web search & fetch.** The `web_search` tool works out of the box: the **`ddgs`** metasearch library is a bundled dependency, so key-free web search is available right after `pip install -e .` (it handles search engines' anti-bot protections — the most reliable key-free option). If `TAVILY_API_KEY` is set, Tavily is used first (most reliable overall). The tool also falls back to a best-effort DuckDuckGo scrape and the Instant Answer JSON API. Keyless engines can occasionally rate-limit automated requests; if a search returns empty, retry after a few seconds or set a Tavily key. The companion `web_fetch` tool downloads a page and returns its readable text, so the agent can actually **read** a result, not just list it. The agent uses them for everyday lookups and, when it works on code, to fill the gaps it cannot infer from the project's files (the codebase stays the source of truth). On error both return a clear message — never an exception.
 
 **Session logging.** With `--log <folder>` (or `FLAIR_LOG_DIR`) every turn is written to `session-<timestamp>.jsonl` (task, response, tools used, usage) and internal events to `flair.log` — useful to analyze where tokens go.
 
@@ -296,21 +305,21 @@ For unattended runs prefer **stateless** invocations (no `--session`): two sched
 
 **Undo, review, and know what fills the context.** Before every write made by its own tools, Flair snapshots the previous content of the file — once per file per turn — so `/rewind` puts the files back as they were before the last turn (`/rewind 3` for the last three, `/rewind files` to leave the conversation alone), and `/diff` shows everything Flair changed on disk in this session. Rewinding the conversation *shortens* it rather than rewriting it, so what remains is a prefix of what was sent and the prefix cache still holds; if a compaction happened in between, only the files are rewound, and Flair says so. The limits are stated, not hidden: only files written through Flair's tools are tracked (not what a `run_command` changes), and checkpoints live in the process. `/context` breaks the context down — system prompt, tool schemas, messages by role, and the heaviest tool results — against the compaction threshold, so you can see *what* to free, not only how much.
 
-**Check every edit.** Set `FLAIR_POST_EDIT_CMD` (for example `ruff check --quiet {path}`) and the coding agent runs it on every file it edits; the output reaches the model **only when the command fails**, appended to the tool result, so a syntax or lint error is seen in the same step it was introduced — and a clean file costs nothing.
+**Check every edit.** Set `FLAIR_POST_EDIT_CMD` (for example `ruff check --quiet {path}`) and Flair runs it on every file the agent edits; the output reaches the model **only when the command fails**, appended to the tool result, so a syntax or lint error is seen in the same step it was introduced — and a clean file costs nothing.
 
 **Your own commands.** A Markdown file in `.flair/commands/` (project) or `~/.flair/commands/` (personal) becomes a REPL command: `review.md` is `/review`, and `$ARGUMENTS` in the file receives the rest of the line. Built-in commands always win, and `/help` lists the custom ones it finds.
 
 **Forget one note, not all of them.** `/memory forget 3` (the number shown by `/memory`) or `/memory forget staging` (a fragment matching a single note) removes one note; an ambiguous fragment is refused with the candidates listed, never resolved by guessing. The agent can do the same with the `forget` tool when a note turns out to be obsolete or wrong — by text only, because the notes in its instructions are not numbered and, after a removal mid-session, no longer match the real list. As with `/remember`, the system prompt is never rewritten mid-session (the **prefix cache is untouched**): the removal reaches the model in your next message or in the tool result, telling it to disregard the note until the next session boundary refreshes its instructions.
 
-**When the prompt is processed again, Flair shows the measurement.** Every request should extend the previous one, so the endpoint only processes what is new. The endpoint itself reports how many prompt tokens it reused from its cache, and Flair watches that number: when most of a prompt had to be processed again, a line after the turn says how many tokens and in how many requests — `cache · 78k prompt tokens were processed again in 1 request (…)`. In brackets, as a hint, what had changed on Flair's side (another agent took the turn, the conversation was rewritten, a side request ran in between); if nothing had, it says so — the endpoint simply did not reuse its cache. Nothing is reported on inference alone: a request that differs from the previous one but is served from cache stays silent, and an endpoint that never reports cache figures is never accused.
+**When the prompt is processed again, Flair shows the measurement.** Every request should extend the previous one, so the endpoint only processes what is new. The endpoint itself reports how many prompt tokens it reused from its cache, and Flair watches that number: when most of a prompt had to be processed again, a line after the turn says how many tokens and in how many requests — `cache · 78k prompt tokens were processed again in 1 request (…)`. In brackets, as a hint, what had changed on Flair's side (the system prompt changed, the conversation was rewritten, a side request ran in between); if nothing had, it says so — the endpoint simply did not reuse its cache. Nothing is reported on inference alone: a request that differs from the previous one but is served from cache stays silent, and an endpoint that never reports cache figures is never accused.
 
 **Plan mode.** `/plan` puts the session in plan mode: the agent can read, search and explore, but edits and commands are refused, and it answers with a precise plan instead. `/plan` again (or `/plan off`) lets it execute. The refusal happens when a tool is about to run — the tool list and the system prompt do not change, so the **prefix cache is untouched** — and the model is told in your next message, so it does not waste a step trying. The prompt shows `plan` while it is on, and it holds regardless of `FLAIR_AUTO_APPROVE`.
 
-**The agent knows where it is.** Both agents (and the `explore` sub-agent) are told the working directory in their system prompt, and that "this folder" or "here" means that directory — so "there is a manual in this folder" makes the agent list the folder instead of searching the whole computer. The general agent's file tools accept paths relative to it (`.` is the folder itself). The path is stable for the whole session, so it costs nothing in cache; `/root` updates it for both agents, and the rebuilt agent keeps the session state — memory, background jobs, checkpoints, plan mode.
+**The agent knows where it is.** The agent (and the `explore` sub-agent) is told the working directory in its system prompt, and that "this folder" or "here" means that directory — so "there is a manual in this folder" makes it list the folder instead of searching the whole computer. Every file tool accepts paths relative to it (`.` is the folder itself), and the same block says what can be read and where changes are allowed. The path is stable for the whole session, so it costs nothing in cache; `/root` updates it, and the rebuilt agent keeps the session state — memory, background jobs, checkpoints, plan mode.
 
-**Slot pinning for llama-server.** A slot keeps the evaluated prompt in its KV cache. A request with a different prompt on the same slot — the `explore` sub-agent, the router, the fallback summary — replaces it, and the next step of the conversation starts from zero. With `LOCAL_SLOT_MAIN` and `LOCAL_SLOT_SIDE` set to two different slots, Flair sends the conversation and the side requests to separate ones (`id_slot`). The server must have at least two slots (`--parallel 2`, and `--kv-unified` so they share the context instead of halving it); with a single slot every id selects the same one. Unset, nothing is sent.
+**Slot pinning for llama-server.** A slot keeps the evaluated prompt in its KV cache. A request with a different prompt on the same slot — the `explore` sub-agent, the fallback summary — replaces it, and the next step of the conversation starts from zero. With `LOCAL_SLOT_MAIN` and `LOCAL_SLOT_SIDE` set to two different slots, Flair sends the conversation and the side requests to separate ones (`id_slot`). The server must have at least two slots (`--parallel 2`, and `--kv-unified` so they share the context instead of halving it); with a single slot every id selects the same one. Unset, nothing is sent.
 
-**Long command output is kept, not lost.** When a command prints more than `FLAIR_CMD_MAX`, the result is truncated as before, but the full output is saved — under `.flair/cmd-output/` for the coding agent, in the temp folder for the general one — and the result says where. The agent reads the range it needs or greps the file instead of running the test suite again. The folder ignores itself in git, keeps the last 20 outputs, and is skipped by project-wide searches.
+**Long command output is kept, not lost.** When a command prints more than `FLAIR_CMD_MAX`, the result is truncated as before, but the full output is saved under `.flair/cmd-output/` in the working directory, and the result says where. The agent reads the range it needs or greps the file instead of running the test suite again. The folder ignores itself in git, keeps the last 20 outputs, and is skipped by project-wide searches.
 
 **Multi-line messages and history.** A line containing only `"""` opens a block: everything you type or paste after it belongs to the same message, until a closing `"""`. It works the same on every platform, and `Ctrl-C` inside a block cancels it without leaving the REPL. On Linux and macOS the prompt also has line editing and a history that survives across sessions (arrow keys; kept in `~/.flair/history`, readable only by you). That part relies on Python's `readline`, which does not exist on Windows: there the console keeps offering its own in-session history, as before. No dependency is added, and none of this is loaded in headless runs.
 
@@ -340,7 +349,7 @@ For unattended runs prefer **stateless** invocations (no `--session`): two sched
 - **Context compaction**: when the context exceeds a threshold (a fraction of the model window, default 75%), the older part is summarized into **one** message and the run continues with a new, stable prefix. You pay the cache miss **once per compaction**, not every turn — unlike naive agent loops that invalidate the cache every turn. Context size is measured exactly from the API's `prompt_tokens` (no tokenizer to install). Before summarizing, a free deterministic **stage 0** prunes provably-superseded tool outputs — duplicates of identical calls, reads of files later overwritten by a full `write_file`, and partial reads covered by a later full read — replacing them with a short stub (tool-call pairing stays intact, the freshest occurrence always survives). If pruning alone brings the context back under the threshold **with real margin** (`FLAIR_PRUNE_HYSTERESIS`, default 10% of the window), the LLM summary is skipped entirely: space is reclaimed **without** trading detail for a summary — while a borderline prune proceeds straight to compaction, so the (already paid) prefix-cache break is paid **once**, not twice in a few steps. Disable with `FLAIR_COMPACT_PRUNE=false`. The summarization call itself is **cache-friendly**: the summarize instruction is appended to the conversation as-is (same system prompt, same byte-identical history, same tool schemas), so the provider reuses the cached prefix and the whole history is billed at cache-hit rates instead of being re-sent as a fresh prompt (~5-30x cheaper per compaction depending on how much the legacy render would have truncated, and the summarizer sees full tool outputs instead of truncated stubs); the summarize call also sends `tool_choice="none"`, so a thinking model cannot answer the instruction with a tool call — the failure mode that used to push every local-model compaction onto the lossy fallback; on an anomalous reply or overflow it still falls back to the legacy compressed render. If the provider still reports an overflow, Flair prunes, compacts aggressively and retries once. Prefix-cache breaks are counted per session (`/cost`, JSONL log), and the forced final answer (step cap / loop) keeps the tool schemas in the request while forbidding calls, so it no longer pays a full cache miss just to ask for text.
 - **Targeted thinking**: with `--think`, the reasoning model is used on the **first** step (planning); the tool loop continues with the fast, cheap model, **inheriting the preserved reasoning chain** (V4 passback) instead of re-deriving it. Opt-in: `FLAIR_THINK_STEPS=all` keeps the reasoner for the whole turn.
 - **Targeted tool output**: files read with `offset`/`limit`, grep/commands truncated with a hint to narrow down.
-- **Near-free router**: bare continuations ("procedi", "ok", "go ahead"…) stick to the current mode **deterministically, with zero LLM calls** — a contentless message carries no routing signal, and letting a model decide it can switch agent mid-task (different sandbox, prompt and tools) and invalidate the cached prefix. Everything else is decided by one tiny LLM call (response capped to **a few tokens**), with a keyword+sticky heuristic as offline fallback.
+- **One agent, one prefix**: there is no router and no second agent. A change of subject ("fix this test" → "open the docs page" → "ok, go on") is one more message on the same system prompt and tool list: nothing is processed again because of *what* you asked, and no model call is spent deciding who should answer.
 - **Resilient edit_file**: no "old_string not found" loops caused by whitespace/indentation (see above) → fewer wasted attempts.
 - No aggressive budget: the only brake is the repeated-identical-call detector, which leads to a **clean finish** instead of a loop.
 
@@ -367,7 +376,8 @@ def screenshot(ctx: ToolContext, path: str) -> str:
 ```
 
 Then add it to the `TOOLS` list of the right module (`tools/coding.py`, `tools/system.py` or
-`tools/web.py`). Nothing else to touch: dispatch and schema are automatic. The decorator takes
+`tools/web.py`; `DESKTOP_TOOLS` in `tools/system.py` for the switchable desktop group). Nothing
+else to touch: dispatch and schema are automatic. The decorator takes
 three flags that the engine acts on: `destructive` (approval gate, and the tool disappears in
 `--read-only`), `stages_media` (the tool hands an image to the loop, so it runs on the shared
 context and never in a parallel worker) and `background` (the tool manages long-running
@@ -405,6 +415,8 @@ execution** (ordered append, exact delegated-usage accounting, destructive batch
 shared registries by reference), `repo_map` across ~two dozen languages, the read-only
 **`explore`** sub-agent, `plan`, web **search**/**fetch**, **session persistence** and
 **session memory** (dedup, secret filtering, hard cap, prompt injection only at boundaries),
+the **single agent** (one prompt and one tool list whatever is asked, the read and write
+perimeters with their switches, tool groups that leave the prompt together with their tools),
 `grep` context/files-only modes, root-confined `move_path`, **honest `read_file` headers**,
 **document extraction**, **vision** (multipart content, staged attachments, pre-send
 validation, poisoned-attachment neutralization, image pruning), **background jobs** (dispatch,

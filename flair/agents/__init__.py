@@ -1,3 +1,3 @@
-from . import coding, explorer, general
+from . import explorer, main
 
-__all__ = ["coding", "explorer", "general"]
+__all__ = ["explorer", "main"]

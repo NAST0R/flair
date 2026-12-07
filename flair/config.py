@@ -212,7 +212,7 @@ def price_for(provider: str, model: str, when: datetime | None = None,
     return (hit, miss, out)
 
 
-# Nomi dei file di istruzioni di progetto caricati nel prompt dell'agente coding.
+# Nomi dei file di istruzioni di progetto caricati nel prompt dell'agente.
 PROJECT_INSTRUCTION_FILES = ("AGENTS.md", "FLAIR.md", "CLAUDE.md", ".flair.md")
 
 
@@ -302,12 +302,12 @@ class Config:
     # schermo per l'umano, cioè il comportamento pre-esistente.
     context_tell_model: bool = False
 
-    # Controllo dopo ogni edit del coding agent (v. tools/post_edit.py): comando con
+    # Controllo dopo ogni edit di un file (v. tools/post_edit.py): comando con
     # `{path}` (o il path in coda), eseguito sul file appena modificato; l'output
     # entra nel risultato del tool SOLO se fallisce. Vuoto = nessun controllo.
     # Slot di llama-server per le due corsie (v. LocalProvider._apply_lane): la
-    # conversazione principale e le richieste laterali (sub-agente, router,
-    # riassunto di ripiego). None = non inviare `id_slot`, lascia scegliere al server.
+    # conversazione principale e le richieste laterali (sub-agente, riassunto di
+    # ripiego). None = non inviare `id_slot`, lascia scegliere al server.
     # Il provider locale rimanda al server il ragionamento dei passi precedenti
     # (v. LocalProvider). Spento, ogni passo riparte dai soli artefatti visibili.
     local_keep_reasoning: bool = True
@@ -326,6 +326,14 @@ class Config:
 
     # Filesystem / tool
     root: Path = Path(".")
+    # Perimetro dei tool sui file (v. tools/fs.py). Le scritture (write/edit/
+    # multi_edit/move) restano dentro la cartella di lavoro; le letture valgono
+    # ovunque, salvo chiuderle anch'esse lì dentro per un'esecuzione non presidiata.
+    confine_writes: bool = True
+    confine_reads: bool = False
+    # Gruppo «desktop»: aprire applicazioni, file e URL, appunti, ricerca nelle
+    # cartelle dell'utente. A False quei tool non esistono (utile su un server).
+    desktop_tools: bool = True
     read_file_max_chars: int = 12000
     grep_max_chars: int = 6000
     command_max_chars: int = 8000
@@ -334,7 +342,7 @@ class Config:
     search_max_results: int = 80
     search_max_scanned: int = 200_000
 
-    # Ricerca web (agente generico)
+    # Ricerca web
     tavily_api_key: str | None = None
     web_max_results: int = 5
 
@@ -534,6 +542,9 @@ def load_config() -> Config:
         post_edit_cmd=os.getenv("FLAIR_POST_EDIT_CMD", ""),
         post_edit_glob=os.getenv("FLAIR_POST_EDIT_GLOB", "*"),
         root=Path(os.getenv("FLAIR_ROOT", ".")).expanduser().resolve(),
+        confine_writes=_bool("FLAIR_CONFINE_WRITES", True),
+        confine_reads=_bool("FLAIR_CONFINE_READS", False),
+        desktop_tools=_bool("FLAIR_DESKTOP_TOOLS", True),
         read_file_max_chars=_int("FLAIR_READ_MAX", 12000),
         grep_max_chars=_int("FLAIR_GREP_MAX", 6000),
         command_max_chars=_int("FLAIR_CMD_MAX", 8000),

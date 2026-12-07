@@ -202,10 +202,9 @@ _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens",
 
 @dataclass
 class Conversation:
-    """Memoria CONDIVISA dai due agenti: una sola conversazione, così passare da
-    coding a general (o viceversa) NON perde il contesto né forza l'utente a
-    ripetersi. Il system prompt NON sta qui — ogni agente antepone il proprio alla
-    chiamata, mantenendo focalizzazione e (per coding) confinamento.
+    """La storia dei messaggi, separata dall'agente che la usa: sopravvive quando
+    l'agente viene ricostruito (/root) e un sub-agente ne riceve una propria,
+    isolata. Il system prompt NON sta qui — l'agente lo antepone alla chiamata.
 
     Tiene anche il tracking esatto del contesto (token dell'ultima chiamata + indice
     di quanto era già stato inviato) e l'uso cumulativo della sessione, perché sono
@@ -296,8 +295,8 @@ class Agent:
         # L'agente non legge stdin — l'I/O resta al CLI, che sa se c'è un terminale.
         self.on_interrupt = on_interrupt
 
-        # La memoria è condivisa: chi passa la stessa Conversation ai due agenti li fa
-        # ragionare sulla stessa storia. Il system prompt è anteposto alla chiamata.
+        # La conversazione può arrivare da fuori (la sessione del CLI la conserva
+        # quando ricostruisce l'agente). Il system prompt è anteposto alla chiamata.
         self.convo = conversation if conversation is not None else Conversation()
 
         # Stato condiviso passato ai tool. Il provider serve ai tool che delegano a
@@ -1053,7 +1052,7 @@ class Agent:
         parallelo. Quando stava soltanto nel primo, una regola NEGA su un tool non
         distruttivo veniva aggirata: bastava che il modello chiedesse due tool nello
         stesso passo perché girassero in parallelo, senza passare di qui."""
-        verdict = self.cfg.permissions.decide(name, args)
+        verdict = self.cfg.permissions.decide(name, args, self.cfg.root)
         if verdict == "deny":
             # NEGA vale per qualunque tool e vince su tutto, anche sull'approvazione
             # automatica.

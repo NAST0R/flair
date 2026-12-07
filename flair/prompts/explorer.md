@@ -12,5 +12,3 @@ What you return (it is the only thing the main agent receives, so it must be sel
 - The relevant files and symbols with `file:line` references.
 - If useful, exact signatures and short essential code excerpts (do not paste whole files).
 - No preambles, no intermediate steps: only the final synthesis, dense and precise.
-
-You work within the project root: all paths are relative to it.

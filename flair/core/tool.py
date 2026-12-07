@@ -119,7 +119,7 @@ class ToolContext:
     # consegna come messaggio utente dopo i risultati del batch. None = spenta.
     pending_images: Any = None
     # Registro dei job in background (BackgroundJobs), condiviso per riferimento
-    # con i worker paralleli e con gli altri agenti. None = feature non disponibile.
+    # con i worker paralleli. None = feature non disponibile.
     jobs: Any = None
     # Checkpoint dei file per /rewind e /diff (Checkpoints). None = non tracciati.
     checkpoints: Any = None
@@ -229,7 +229,7 @@ def tool(name: str, description: str, parameters: dict, destructive: bool = Fals
 
 def read_only_safe(tools: list[Tool]) -> list[Tool]:
     """I tool che restano in modalità read_only: né scritture, né comandi, né job in
-    background, né azioni sulla macchina. Un solo punto per entrambi gli agenti."""
+    background, né azioni sulla macchina."""
     return [t for t in tools if not (t.destructive or t.background or t.acts)]
 
 

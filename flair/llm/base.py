@@ -325,10 +325,10 @@ class PrefixWatch:
     riusare la cache — e dice perché.
 
     In locale è la differenza fra una risposta immediata e minuti di prefill, e le
-    cause possibili sono poche: il system prompt è cambiato (un altro agente, la
-    memoria aggiornata a un confine), l'elenco dei tool è cambiato, la storia è
+    cause possibili sono poche: il system prompt è cambiato (la cartella di lavoro
+    o la memoria, aggiornate a un confine), l'elenco dei tool è cambiato, la storia è
     stata riscritta (compattazione, potatura, /rewind), oppure nel mezzo è passata
-    una richiesta LATERALE — sub-agente, router, riassunto di ripiego — che su un
+    una richiesta LATERALE — sub-agente, riassunto di ripiego — che su un
     server con un solo slot sostituisce la conversazione in cache. Le prime tre le
     decide flair, la quarta dipende dal server: distinguerle è ciò che serve per
     sapere dove intervenire. Costo: un hash per messaggio, trascurabile rispetto a
@@ -352,7 +352,7 @@ class PrefixWatch:
         if before is None:
             return None
         if previous_lane != "main" and not isolated:
-            return ("a side request (sub-agent, router or fallback summary) ran in between: "
+            return ("a side request (sub-agent or fallback summary) ran in between: "
                     "on a single-slot local server it replaces the cached conversation "
                     "(see LOCAL_SLOT_MAIN / LOCAL_SLOT_SIDE)")
         old_tools, old = before
@@ -361,7 +361,7 @@ class PrefixWatch:
         for i, (a, b) in enumerate(zip(old, fps, strict=False)):
             if a != b:
                 if i == 0:
-                    return "the system prompt changed (another agent, or the memory was refreshed)"
+                    return "the system prompt changed (the working folder or the memory was refreshed)"
                 return (f"the conversation changed at message {i} of {len(old)} "
                         "(compaction, pruning or /rewind)")
         if len(fps) < len(old):
@@ -372,9 +372,9 @@ class PrefixWatch:
 @contextlib.contextmanager
 def side_requests(provider):
     """Marca come LATERALI le richieste fatte dentro il blocco: quelle con un prompt
-    diverso dalla conversazione principale (sub-agente, router, riassunto di
-    ripiego). Funziona con qualunque oggetto — un provider finto o None restano
-    intatti — perché la firma di `complete()` non cambia."""
+    diverso dalla conversazione principale (sub-agente, riassunto di ripiego).
+    Funziona con qualunque oggetto — un provider finto o None restano intatti —
+    perché la firma di `complete()` non cambia."""
     enter = getattr(provider, "_enter_side", None)
     if enter is None:
         yield

@@ -9,7 +9,9 @@ confermare. Le regole dicono cosa è permesso e cosa no, una volta per tutte:
     web_fetch                     l'intero tool
 
 `*` è un jolly (stile glob). L'argomento confrontato è il comando per i tool che
-ne eseguono uno, il percorso per quelli che agiscono su un file.
+ne eseguono uno, il percorso per quelli che agiscono su un file: relativo alla
+cartella di lavoro se il file sta lì dentro, assoluto altrimenti — in qualunque
+modo il modello lo abbia scritto.
 
 Ordine: NEGA vince su tutto (anche su `--yes`), poi PERMETTI, altrimenti si chiede
 — o, in un'esecuzione non presidiata, si rifiuta e l'agente prosegue.
@@ -27,6 +29,7 @@ import fnmatch
 import posixpath
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 _RULE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(?:\((.*)\))?$", re.S)
 
@@ -85,6 +88,23 @@ def _target(args: dict) -> tuple[str | None, bool]:
     return None, False
 
 
+def _on_disk(path: str, root: Path) -> str:
+    """Lo stesso percorso come sta davvero su disco, nella forma in cui si scrive una
+    regola: relativo alla cartella di lavoro se il file è lì dentro, assoluto
+    altrimenti. Un file si può indicare in più modi — assoluto, con `~`, passando
+    da un link simbolico — e una regola deve valere per tutti: NEGA
+    `edit_file(secrets/*)` non fermava `/home/me/progetto/secrets/chiave.pem`."""
+    try:
+        p = Path(path).expanduser()
+        full = (p if p.is_absolute() else root / p).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return path                 # non è un percorso valido: lo rifiuterà il tool
+    try:
+        return full.relative_to(root).as_posix()
+    except ValueError:
+        return full.as_posix()
+
+
 @dataclass(frozen=True)
 class Permissions:
     allow: tuple[Rule, ...] = ()
@@ -93,11 +113,21 @@ class Permissions:
     def __bool__(self) -> bool:
         return bool(self.allow or self.deny)
 
-    def decide(self, name: str, args: dict) -> str | None:
-        """'deny', 'allow', oppure None quando nessuna regola si pronuncia."""
-        target, is_command = _target(args)
+    def decide(self, name: str, args: dict, root: Path | None = None) -> str | None:
+        """'deny', 'allow', oppure None quando nessuna regola si pronuncia. Con `root`
+        (la cartella di lavoro) i percorsi si confrontano per ciò che indicano su
+        disco, non per come sono scritti."""
+        if not self:
+            return None
+        written, is_command = _target(args)
+        target = written
+        if root is not None and written is not None and not is_command:
+            target = _on_disk(written, root)
+        # NEGA guarda il percorso com'è scritto E com'è su disco: basta una delle due.
+        # PERMETTI solo com'è su disco: `docs/link/x` non passa per `docs/*` se il
+        # link porta altrove.
         for rule in self.deny:
-            if self._matches(rule, name, target):
+            if self._matches(rule, name, written) or self._matches(rule, name, target):
                 return "deny"
         for rule in self.allow:
             if rule.pattern is not None and is_command and target and _SHELL_META.search(target):

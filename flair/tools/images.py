@@ -121,17 +121,18 @@ def load_image_part(cfg, path: Path) -> tuple[dict, str]:
     return part, f"{path.name}{note}, ~{len(data) // 1024} KB"
 
 
-def view_image_impl(ctx: ToolContext, path: str, root: Path | None) -> str:
-    """Corpo condiviso di `view_image` (coding: confinato alla radice; general:
-    tutta la macchina — stesso pattern di read_file). Gate a runtime sul flag
-    vision dello slot ATTIVO: così vale anche dopo un /provider a metà sessione."""
+def view_image_impl(ctx: ToolContext, path: str) -> str:
+    """Corpo di `view_image`: una lettura, con lo stesso perimetro di read_file. Gate
+    a runtime sul flag vision dello slot ATTIVO: così vale anche dopo un /provider
+    a metà sessione."""
     if not getattr(ctx.cfg.active, "vision", False):
         return (
             "❌ The current provider/endpoint has no vision support. Enable it only "
             "if the endpoint really accepts images (e.g. llama-server with --mmproj): "
             "set DEEPSEEK_VISION / OPENAI_VISION / LOCAL_VISION=true in .env."
         )
-    full = fs.resolve(root, path)
+    root = ctx.cfg.root
+    full = fs.resolve_read(ctx.cfg, path)
     part, note = load_image_part(ctx.cfg, full)
     if ctx.pending_images is None:
         ctx.pending_images = []

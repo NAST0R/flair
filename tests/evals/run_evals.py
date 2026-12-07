@@ -38,14 +38,8 @@ prepare_output()
 
 from tasks import TASKS, EvalTask  # noqa: E402
 
-from flair.agents import coding as coding_agent  # noqa: E402
-from flair.agents import general as general_agent  # noqa: E402
+from flair.agents import main as main_agent  # noqa: E402
 from flair.config import load_config  # noqa: E402
-
-
-def _build_agent(cfg, provider, which: str):
-    builder = general_agent if which == "general" else coding_agent
-    return builder.build(cfg, provider)
 
 
 def _estimate_cost(provider, usage, cfg) -> float:
@@ -66,7 +60,7 @@ def _run_one(task: EvalTask, provider_factory, cfg, think: bool) -> dict:
         cfg.root = wd.resolve()
         cfg.auto_approve = True
         provider = provider_factory(cfg)
-        agent = _build_agent(cfg, provider, task.agent)
+        agent = main_agent.build(cfg, provider)
         result = agent.run(task.prompt, think=think or task.think)
         ok = bool(task.check(wd, result.content or ""))
         u = agent.convo.total_usage
@@ -152,7 +146,7 @@ def main(argv=None) -> int:
 
     if args.list:
         for t in tasks:
-            print(f"{t.name:<18} [{t.agent}] {t.description}")
+            print(f"{t.name:<18} {t.description}")
         return 0
 
     if args.self_test:

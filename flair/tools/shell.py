@@ -20,6 +20,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -31,6 +32,13 @@ from .jobs import run_bounded
 
 _OS = platform.system()  # 'Windows' | 'Darwin' | 'Linux'
 _PS_EXE = "powershell" if _OS == "Windows" else "pwsh"
+
+
+def powershell_available() -> bool:
+    """PowerShell è installato su questa macchina? Decide se il tool `run_powershell`
+    esiste: dove manca sarebbe uno schema inviato a ogni richiesta per rispondere
+    soltanto «non trovato»."""
+    return shutil.which(_PS_EXE) is not None
 
 # `powershell [-flag...] -Command "<script>"` → cattura <script> (anche multi-riga).
 _PS_WRAPPER = re.compile(
@@ -118,11 +126,11 @@ def format_command_output(proc: subprocess.CompletedProcess, command: str | None
                           root: Path | None = None) -> str:
     """Compone l'output di un processo (stdout + eventuale stderr + exit code) e lo
     tronca. Se ``command`` è dato, antepone la riga ``$ command``. Unico punto per
-    questa formattazione, condiviso da run_command (coding e generico) e PowerShell.
+    questa formattazione, condiviso da run_command e run_powershell.
 
     Con ``out_dir``, un output oltre il tetto viene salvato per intero e il
     risultato dice dove: il percorso è relativo a ``root`` quando il file sta nella
-    radice del progetto (è la forma che i tool del coding agent accettano)."""
+    cartella di lavoro."""
     out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
     header = (f"$ {command}\n" if command else "") + f"(exit code {proc.returncode})\n"
     full = header + out.strip()
@@ -141,9 +149,7 @@ def format_command_output(proc: subprocess.CompletedProcess, command: str | None
 
 def run_command_impl(command: str, timeout: int, cwd: str | None, max_chars: int,
                      out_dir: Path | None = None, root: Path | None = None) -> str:
-    """Esegue un comando di shell e ne restituisce l'output formattato/troncato.
-    Condivisa dai due agenti: cambia solo ``cwd`` (coding → radice del progetto;
-    generico → directory di processo)."""
+    """Esegue un comando di shell e ne restituisce l'output formattato/troncato."""
     try:
         proc = run_shell(command, timeout, cwd=cwd)
     except subprocess.TimeoutExpired:

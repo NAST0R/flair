@@ -1,9 +1,7 @@
 """Suite di test offline (nessuna rete).
 
-Esercita: normalizzazione usage dei due provider, parsing robusto args,
-rilevamento reasoning model, router euristico, ed entrambi gli agenti
-end-to-end (con un provider fittizio) sui tool reali — coding sandboxato e
-generico cross-platform.
+Esercita: normalizzazione usage dei provider, parsing robusto args, rilevamento
+reasoning model, e l'agente end-to-end (con un provider fittizio) sui tool reali.
 """
 
 from __future__ import annotations
@@ -23,18 +21,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from _output import prepare_output
 
-from flair.agents import coding as coding_agent
-from flair.agents import general as general_agent
+from flair.agents import main as main_agent
 from flair.config import load_config
-from flair.core import router
 from flair.core.agent import Conversation
 from flair.core.tool import ToolContext, ToolError
 from flair.llm import LLMResponse, ToolCall, Usage, is_context_overflow, parse_tool_args
 from flair.llm.base import OpenAICompatProvider
 from flair.llm.deepseek import DeepSeekProvider
 from flair.llm.openai import OpenAIProvider
+from flair.tools import shell as _shell_tools
 from flair.tools import web as web_tools
 from flair.tools.fs import apply_edit
+
+# L'agente ha `run_powershell` solo dove PowerShell è installato (v. agents/main.py):
+# sui runner Linux della CI c'è, su una macchina di sviluppo spesso no. La suite
+# fissa la risposta, così l'elenco dei tool — e ogni asserzione che ne dipende — è
+# identico ovunque; i due rami li verifica test_single_agent, sulla funzione vera.
+_REAL_POWERSHELL_AVAILABLE = _shell_tools.powershell_available
+_shell_tools.powershell_available = lambda: True
 
 PASS = []
 
@@ -195,35 +199,11 @@ def test_reasoning_detection():
     check("deepseek: NON supporta reasoning_effort", not ds.supports_reasoning_effort)
 
 
-# ── 4. router euristico (senza LLM) ───────────────────────────────────────────
-
-def test_router():
-    check("router: codice", router.classify("rifattorizza la funzione parse in main.py", None) == "coding")
-    check("router: generico (browser)", router.classify("aprimi il browser su youtube", None) == "general")
-    check("router: generico (canzone)", router.classify("trovami una canzone sul PC", None) == "general")
-    check("router: sticky su ambiguo", router.classify("e adesso?", None, last_agent="coding") == "coding")
-    # Coniugazioni/clitici italiani devono essere riconosciuti come azioni desktop.
-    check("router: 'aprire' coniugato", router.classify("voglio aprire un sito di news", None) == "general")
-    check("router: 'riproducimi'", router.classify("riproducimi un po' di musica", None) == "general")
-    # 'trova' da solo non deve rubare una ricerca di codice.
-    check("router: 'trova' non ruba il coding",
-          router.classify("trova tutti gli usi della classe Parser", None, last_agent="coding") == "coding")
-    # Costruire software (anche un progetto NUOVO o in una sottocartella) = coding,
-    # nonostante parole come 'sito'/'app' che da sole sembrerebbero generiche.
-    check("router: 'programma un sito' = coding",
-          router.classify("programmi un sito web retro nella cartella corrente, sottocartella retrosite", None) == "coding")
-    check("router: 'crea uno script' = coding",
-          router.classify("creami uno script python che ordina i file", None) == "coding")
-    check("router: \"sviluppa un'app\" = coding",
-          router.classify("sviluppa un'app per la lista della spesa", None) == "coding")
-    # Ma 'aprire'/'far partire' un sito o un'app resta general (niente falsi positivi).
-    check("router: 'apri il sito' = general", router.classify("apri il sito della BBC", None) == "general")
-    check("router: 'fai partire la app' = general", router.classify("fai partire la app di posta", None) == "general")
 
 
-# ── 5. agente CODING end-to-end ───────────────────────────────────────────────
+# ── 5. l'agente su un compito di CODICE, end-to-end ───────────────────────────
 
-def test_coding_agent():
+def test_agent_code_task():
     # Radice nel temp di SISTEMA e RISOLTA: su Windows "/tmp" è un path senza
     # lettera di drive, e la sandbox (relative_to su path risolti) rigetterebbe
     # ogni file — gli edit non si applicherebbero mai. Vale per tutti i test.
@@ -241,26 +221,37 @@ def test_coding_agent():
         LLMResponse(tool_calls=[tc("write_file", path="pkg/new.py", content="X=1\n")], usage=Usage(prompt_tokens=10, total_tokens=10)),
         LLMResponse(content="Fatto.", usage=Usage(prompt_tokens=10, total_tokens=10)),
     ])
-    agent = coding_agent.build(cfg, fake)
+    agent = main_agent.build(cfg, fake)
     res = agent.run("esplora e modifica")
 
-    check("coding: termina 'done'", res.stopped_reason == "done", res.stopped_reason)
-    check("coding: edit applicato", "# somma" in (root / "app.py").read_text())
-    check("coding: write applicato", (root / "pkg" / "new.py").exists())
+    check("codice: termina 'done'", res.stopped_reason == "done", res.stopped_reason)
+    check("codice: edit applicato", "# somma" in (root / "app.py").read_text())
+    check("codice: write applicato", (root / "pkg" / "new.py").exists())
 
     # append-only: ogni snapshot è prefisso del successivo
     ok = all(b[: len(a)] == a for a, b in zip(fake.seen, fake.seen[1:], strict=False))
-    check("coding: messaggi append-only", ok)
+    check("codice: messaggi append-only", ok)
 
-    # sandbox
+    # Perimetro: le SCRITTURE restano nella cartella di lavoro, le letture no.
+    outside = Path(tempfile.gettempdir(), "flair3_coding_outside").resolve()
+    shutil.rmtree(outside, ignore_errors=True)
+    outside.mkdir(parents=True)
+    (outside / "appunti.txt").write_text("fuori dal progetto\n", encoding="utf-8")
     fake2 = FakeProvider([
-        LLMResponse(tool_calls=[tc("read_file", path="../../../etc/passwd")], usage=Usage(total_tokens=1)),
-        LLMResponse(content="bloccato", usage=Usage(total_tokens=1)),
+        LLMResponse(tool_calls=[tc("write_file", path="../flair3_coding_outside/x.py", content="1")],
+                    usage=Usage(total_tokens=1)),
+        LLMResponse(tool_calls=[tc("read_file", path=str(outside / "appunti.txt"))], usage=Usage(total_tokens=1)),
+        LLMResponse(content="fatto", usage=Usage(total_tokens=1)),
     ])
-    a2 = coding_agent.build(cfg, fake2)
-    a2.run("leggi passwd")
-    tmsgs = [m for m in a2.messages if m["role"] == "tool"]
-    check("coding: sandbox blocca uscita", any("outside the working root" in m["content"] for m in tmsgs))
+    a2 = main_agent.build(cfg, fake2)
+    a2.run("scrivi fuori, poi leggi gli appunti")
+    tmsgs = [m["content"] for m in a2.messages if m["role"] == "tool"]
+    check("codice: una scrittura fuori dalla cartella di lavoro è rifiutata",
+          "outside the working directory" in tmsgs[0] and not (outside / "x.py").exists(), tmsgs[0][:120])
+    check("codice: il rifiuto dice come si toglie il limite", "FLAIR_CONFINE_WRITES=false" in tmsgs[0])
+    check("codice: una lettura fuori dalla cartella di lavoro riesce",
+          "fuori dal progetto" in tmsgs[1], tmsgs[1][:120])
+    shutil.rmtree(outside, ignore_errors=True)
 
     # edit ambiguo
     (root / "amb.py").write_text("x = 1\nx = 1\n", encoding="utf-8")
@@ -268,21 +259,21 @@ def test_coding_agent():
         LLMResponse(tool_calls=[tc("edit_file", path="amb.py", old_string="x = 1", new_string="x = 2")], usage=Usage(total_tokens=1)),
         LLMResponse(content="ambiguo", usage=Usage(total_tokens=1)),
     ])
-    a3 = coding_agent.build(cfg, fake3)
+    a3 = main_agent.build(cfg, fake3)
     a3.run("edit ambiguo")
     tmsg = [m for m in a3.messages if m["role"] == "tool"][0]["content"]
-    check("coding: edit ambiguo rifiutato", "occurs 2 times" in tmsg and (root / "amb.py").read_text() == "x = 1\nx = 1\n")
+    check("codice: edit ambiguo rifiutato", "occurs 2 times" in tmsg and (root / "amb.py").read_text() == "x = 1\nx = 1\n")
 
     # anti-loop
     loop = [LLMResponse(tool_calls=[tc("read_file", path="app.py")], usage=Usage(total_tokens=1)) for _ in range(10)]
-    a4 = coding_agent.build(cfg, FakeProvider(loop + [LLMResponse(content="x", usage=Usage(total_tokens=1))] * 5))
+    a4 = main_agent.build(cfg, FakeProvider(loop + [LLMResponse(content="x", usage=Usage(total_tokens=1))] * 5))
     r4 = a4.run("loop")
-    check("coding: anti-loop ferma", r4.stopped_reason == "loop" and r4.steps < cfg.max_steps, f"{r4.stopped_reason}/{r4.steps}")
+    check("codice: anti-loop ferma", r4.stopped_reason == "loop" and r4.steps < cfg.max_steps, f"{r4.stopped_reason}/{r4.steps}")
 
 
-# ── 6. agente GENERICO end-to-end ─────────────────────────────────────────────
+# ── 6. lo stesso agente su un compito di SCRIVANIA, end-to-end ────────────────
 
-def test_general_agent():
+def test_agent_desktop_task():
     root = Path(tempfile.gettempdir(), "flair3_general").resolve()
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True, exist_ok=True)
@@ -298,7 +289,7 @@ def test_general_agent():
         LLMResponse(tool_calls=[tc("open_url", url="about:blank")], usage=Usage(total_tokens=1)),
         LLMResponse(content="Ecco i risultati.", usage=Usage(total_tokens=1)),
     ])
-    agent = general_agent.build(cfg, fake)
+    agent = main_agent.build(cfg, fake)
     # `open_url` è l'unico tool del batch che farebbe un'azione REALE sul sistema
     # (avvia il browser predefinito). Nei test si intercetta webbrowser.open: così
     # l'esito è deterministico su OGNI piattaforma — su un runner CI Windows il
@@ -316,14 +307,407 @@ def test_general_agent():
         _st.webbrowser.open = real_open
 
     tmsgs = [m["content"] for m in agent.messages if m["role"] == "tool"]
-    check("general: termina 'done'", res.stopped_reason == "done", res.stopped_reason)
-    check("general: get_datetime ok", any("20" in t for t in tmsgs))  # un anno 20xx
-    check("general: system_info ok", any("OS:" in t for t in tmsgs))
-    check("general: search_files trova mp3", any("song_test.mp3" in t for t in tmsgs))
-    check("general: read_file legge note", any("mondo" in t for t in tmsgs))
-    check("general: open_url non crasha", any(("browser" in t.lower() or "about:blank" in t) for t in tmsgs))
-    check("general: open_url ha chiesto l'URL giusto, senza toccare il sistema",
+    check("scrivania: termina 'done'", res.stopped_reason == "done", res.stopped_reason)
+    check("scrivania: get_datetime ok", any("20" in t for t in tmsgs))  # un anno 20xx
+    check("scrivania: system_info ok", any("OS:" in t for t in tmsgs))
+    check("scrivania: search_files trova mp3", any("song_test.mp3" in t for t in tmsgs))
+    check("scrivania: read_file legge note", any("mondo" in t for t in tmsgs))
+    check("scrivania: open_url non crasha", any(("browser" in t.lower() or "about:blank" in t) for t in tmsgs))
+    check("scrivania: open_url ha chiesto l'URL giusto, senza toccare il sistema",
           opened == ["about:blank"], str(opened))
+
+
+# ── 6b. UN solo agente: il contratto che sostituisce router e modalità ────────
+
+def test_single_agent():
+    """Fino a ieri gli agenti erano due — codice e scrivania — scelti da un router a
+    ogni turno, sulla stessa conversazione. Ogni cambio sostituiva system prompt ed
+    elenco dei tool, cioè l'intero prefisso in cache, e una richiesta instradata male
+    lasciava l'agente senza i tool che servivano («analizza questo progetto» finiva
+    alla scrivania). Qui si fissa il contratto dell'agente unico:
+      1. di default ha OGNI tool del pacchetto, ognuno una volta sola;
+      2. ciò che è facoltativo si decide all'avvio e porta via con sé la sua parte di
+         prompt: mai istruzioni su un tool che non c'è;
+      3. si legge ovunque; le modifiche restano nella cartella di lavoro finché
+         FLAIR_CONFINE_WRITES non le libera, e il prompt dice quale delle due vale;
+      4. qualunque cosa si chieda, la richiesta N+1 estende la N."""
+    import contextlib as _ctx
+    import os as _os
+    import re as _re
+
+    from rich.console import Console as _Console
+
+    import flair
+    from flair.agents import explorer as _explorer
+    from flair.checkpoints import Checkpoints
+    from flair.cli import CLI, _build_parser
+    from flair.session_store import SessionStore
+    from flair.tools import all_tool_names
+    from flair.tools import coding as _ct
+    from flair.tools import system as _sys_tools
+
+    def names_of(agent) -> list[str]:
+        return [t["function"]["name"] for t in agent.toolset.schemas()]
+
+    def attempt(tool_fn, ctx, **args) -> str:
+        """L'esito come lo riceve il modello: un rifiuto arriva come testo."""
+        try:
+            return tool_fn(ctx, **args)
+        except ToolError as exc:
+            return f"❌ {exc}"
+
+    # ── 0. Un agente solo, anche su disco ────────────────────────────────────
+    # Chi aggiorna copiando i file sopra una copia vecchia si ritrova i moduli del
+    # disegno a due agenti ancora lì: nessuno li importa, quindi nessun errore.
+    pkg = Path(flair.__file__).resolve().parent
+    agent_modules = sorted(p.stem for p in (pkg / "agents").glob("*.py") if p.stem != "__init__")
+    check("agente unico: in agents/ ci sono solo l'agente e il sub-agente",
+          agent_modules == ["explorer", "main"],
+          f"{agent_modules}: i moduli in più sono residui del disegno a due agenti, vanno rimossi")
+    check("agente unico: il router non esiste più", not (pkg / "core" / "router.py").exists(),
+          "flair/core/router.py è un residuo: va rimosso")
+    source = "\n".join(p.read_text(encoding="utf-8") for p in pkg.rglob("*.py"))
+    loaded = set(_re.findall(r'\bload\(\s*"([a-z_]+)"\s*\)', source))
+    orphans = sorted(p.name for p in (pkg / "prompts").glob("*.md") if p.stem not in loaded)
+    check("agente unico: ogni file di prompt è caricato da qualcuno", orphans == [],
+          f"{orphans}: nessun agente li usa, vanno rimossi")
+
+    root = Path(tempfile.mkdtemp(prefix="flair_one_")).resolve()
+    outside = Path(tempfile.mkdtemp(prefix="flair_one_out_")).resolve()
+    sessions = Path(tempfile.mkdtemp(prefix="flair_one_sess_")).resolve()
+    cwd = _os.getcwd()
+    env_keys = ("FLAIR_CONFINE_WRITES", "FLAIR_CONFINE_READS", "FLAIR_DESKTOP_TOOLS")
+    saved_env = {k: _os.environ.pop(k) for k in env_keys if k in _os.environ}
+    try:
+        def build(**overrides):
+            cfg = cfg_for(root)
+            for key, value in overrides.items():
+                setattr(cfg, key, value)
+            return main_agent.build(cfg, None)
+
+        # ── 1. Il default è il più completo ──────────────────────────────────
+        base = load_config()
+        check("default: scritture confinate, letture libere, gruppo desktop acceso",
+              base.confine_writes is True and base.confine_reads is False and base.desktop_tools is True)
+        for raw, expected in (("false", False), ("0", False), ("true", True)):
+            for key in env_keys:
+                _os.environ[key] = raw
+            got = load_config()
+            check(f"default: le tre opzioni, messe a {raw}, vengono lette",
+                  got.confine_writes is expected and got.confine_reads is expected
+                  and got.desktop_tools is expected)
+        for key in env_keys:
+            del _os.environ[key]
+
+        full = build()
+        full_names = names_of(full)
+        check("default: l'agente ha OGNI tool del pacchetto",
+              set(full_names) == all_tool_names(), str(sorted(all_tool_names() ^ set(full_names))))
+        check("default: nessun tool compare due volte", len(full_names) == len(set(full_names)),
+              str(sorted(n for n in set(full_names) if full_names.count(n) > 1)))
+        again = build()
+        check("default: due costruzioni danno lo stesso elenco e lo stesso prompt (prefisso stabile)",
+              again.toolset.schemas() == full.toolset.schemas() and again.system_prompt == full.system_prompt)
+
+        # ── 2. Ciò che è facoltativo esce INTERO: tool e istruzioni ──────────
+        desktop = [t.name for t in _sys_tools.DESKTOP_TOOLS]
+        lean = build(desktop_tools=False)
+        check("desktop spento: escono quei tool, e solo quelli",
+              names_of(lean) == [n for n in full_names if n not in desktop], str(names_of(lean)))
+        check("desktop spento: esce la sua sezione di prompt",
+              "## On the desktop" in full.system_prompt and "## On the desktop" not in lean.system_prompt)
+        check("desktop spento: il prompt non nomina più nessuno di quei tool",
+              [n for n in desktop if n in lean.system_prompt] == [],
+              str([n for n in desktop if n in lean.system_prompt]))
+        check("desktop spento: system_info e get_datetime restano (non sono «scrivania»)",
+              {"system_info", "get_datetime"} <= set(names_of(lean)))
+
+        check("PowerShell presente: run_powershell sta subito dopo run_command, con la sua sezione",
+              full_names[full_names.index("run_command") + 1] == "run_powershell"
+              and "## PowerShell" in full.system_prompt)
+        stub = _shell_tools.powershell_available
+        _shell_tools.powershell_available = lambda: False
+        try:
+            no_ps = build()
+        finally:
+            _shell_tools.powershell_available = stub
+        check("PowerShell assente: run_powershell non esiste, il resto è identico",
+              names_of(no_ps) == [n for n in full_names if n != "run_powershell"], str(names_of(no_ps)))
+        check("PowerShell assente: né la sezione né il nome del tool nel prompt",
+              "## PowerShell" not in no_ps.system_prompt and "run_powershell" not in no_ps.system_prompt)
+        # La funzione VERA (la suite la sostituisce in testa al file): cerca
+        # l'eseguibile giusto per la piattaforma, e niente altro.
+        asked: list[str] = []
+        real_which = _shell_tools.shutil.which
+        try:
+            _shell_tools.shutil.which = lambda exe, *a, **k: (asked.append(exe), "/usr/bin/" + exe)[1]
+            found = _REAL_POWERSHELL_AVAILABLE()
+            _shell_tools.shutil.which = lambda exe, *a, **k: None
+            missing = _REAL_POWERSHELL_AVAILABLE()
+        finally:
+            _shell_tools.shutil.which = real_which
+        check("PowerShell: la disponibilità è la presenza dell'eseguibile (powershell / pwsh)",
+              found is True and missing is False
+              and asked == ["powershell" if _os.name == "nt" else "pwsh"], str(asked))
+
+        read_only = build(read_only=True)
+        check("sola lettura: restano i tool di lettura del gruppo desktop, non quelli che agiscono",
+              {"search_files", "clipboard_get"} <= set(names_of(read_only))
+              and not ({"open_url", "open_path", "open_application", "clipboard_set", "run_powershell"}
+                       & set(names_of(read_only))), str(names_of(read_only)))
+        check("sola lettura: le due sezioni facoltative cadono con i tool che descrivono",
+              "## On the desktop" not in read_only.system_prompt and "## PowerShell" not in read_only.system_prompt
+              and "open_url" not in read_only.system_prompt and "run_powershell" not in read_only.system_prompt)
+        check("sola lettura: del perimetro delle modifiche non si parla (non ci sono tool per farne)",
+              "limited to this directory" not in read_only.system_prompt
+              and "can create and change files anywhere" not in read_only.system_prompt
+              and "You can read files anywhere" in read_only.system_prompt)
+
+        explorer_default = names_of(_explorer.build(cfg_for(root), None))
+        lean_cfg = cfg_for(root)
+        lean_cfg.desktop_tools = False
+        check("sub-agente: le opzioni dell'agente non lo toccano",
+              names_of(_explorer.build(lean_cfg, None)) == explorer_default)
+        check("sub-agente: sola lettura, niente scrivania né comandi",
+              not (set(explorer_default) & set(desktop))
+              and not (set(explorer_default) & {"write_file", "edit_file", "multi_edit", "move_path",
+                                                "run_command", "run_powershell", "run_background"}),
+              str(explorer_default))
+
+        # ── 3. Si legge ovunque, si scrive nella cartella di lavoro ──────────
+        (outside / "nota.txt").write_text("contenuto esterno\n", encoding="utf-8")
+        (outside / "mod.py").write_text("def esterna():\n    return 1\n", encoding="utf-8")
+        (root / "dentro.txt").write_text("contenuto interno\n", encoding="utf-8")
+        ctx = ToolContext(cfg=cfg_for(root))
+        reads = {
+            "read_file": (attempt(_ct.read_file, ctx, path=str(outside / "nota.txt")), "contenuto esterno"),
+            "list_directory": (attempt(_ct.list_directory, ctx, path=str(outside)), "nota.txt"),
+            "glob": (attempt(_ct.glob, ctx, pattern="*.txt", path=str(outside)), "nota.txt"),
+            "grep": (attempt(_ct.grep, ctx, pattern="esterno", path=str(outside)), "nota.txt"),
+            "repo_map": (attempt(_ct.repo_map, ctx, path=str(outside)), "esterna"),
+            "search_files": (attempt(_sys_tools.search_files, ctx, query="nota", locations=[str(outside)]),
+                             "nota.txt"),
+        }
+        for label, (out, needle) in reads.items():
+            check(f"letture: {label} funziona fuori dalla cartella di lavoro",
+                  needle in out and not out.startswith("❌"), out[:120])
+        check("letture: un percorso relativo parte dalla cartella di lavoro, non da quella del processo",
+              "contenuto interno" in attempt(_ct.read_file, ctx, path="dentro.txt")
+              and "dentro.txt" in attempt(_sys_tools.search_files, ctx, query="dentro", locations=["."]))
+        check("letture: `..` porta fuori, in lettura",
+              "contenuto esterno" in attempt(_ct.read_file, ctx, path=f"../{outside.name}/nota.txt"))
+
+        one_edit = [{"old_string": "esterno", "new_string": "X"}]
+        refused = {
+            "write_file fuori dalla cartella di lavoro":
+                attempt(_ct.write_file, ctx, path=str(outside / "nuovo.txt"), content="x"),
+            "write_file che esce con `..`":
+                attempt(_ct.write_file, ctx, path=f"../{outside.name}/rel.txt", content="x"),
+            "edit_file fuori dalla cartella di lavoro":
+                attempt(_ct.edit_file, ctx, path=str(outside / "nota.txt"), old_string="esterno", new_string="X"),
+            "multi_edit fuori dalla cartella di lavoro":
+                attempt(_ct.multi_edit, ctx, path=str(outside / "nota.txt"), edits=one_edit),
+            "move_path che porta un file fuori":
+                attempt(_ct.move_path, ctx, src="dentro.txt", dst=str(outside / "uscito.txt")),
+            "move_path che prende un file da fuori":
+                attempt(_ct.move_path, ctx, src=str(outside / "nota.txt"), dst="entrato.txt"),
+        }
+        for label, out in refused.items():
+            check(f"scritture: {label} è rifiutato", "outside the working directory" in out, out[:120])
+            check(f"scritture: {label}, il rifiuto dice come si toglie il limite",
+                  "FLAIR_CONFINE_WRITES=false" in out, out[-120:])
+        check("scritture: dopo i rifiuti, fuori nulla è cambiato",
+              sorted(p.name for p in outside.iterdir()) == ["mod.py", "nota.txt"]
+              and (outside / "nota.txt").read_text(encoding="utf-8") == "contenuto esterno\n"
+              and (root / "dentro.txt").exists() and not (root / "entrato.txt").exists())
+        link = root / "scorciatoia"
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+            linked = True
+        except (OSError, NotImplementedError):
+            linked = False          # Windows senza il privilegio di creare link simbolici
+        if linked:
+            out = attempt(_ct.write_file, ctx, path="scorciatoia/via-link.txt", content="x")
+            check("scritture: un link simbolico non è una porta d'uscita",
+                  "outside the working directory" in out and not (outside / "via-link.txt").exists(), out[:120])
+            check("letture: lo stesso link, in lettura, si segue",
+                  "contenuto esterno" in attempt(_ct.read_file, ctx, path="scorciatoia/nota.txt"))
+            link.unlink()
+
+        # Limite tolto: le stesse chiamate riescono, e restano annullabili.
+        free = ToolContext(cfg=cfg_for(root))
+        free.cfg.confine_writes = False
+        free.checkpoints = Checkpoints()
+        convo: list = []
+        free.checkpoints.begin_turn(convo)
+        done = {
+            "write_file": attempt(_ct.write_file, free, path=str(outside / "nuovo.txt"), content="x\n"),
+            "edit_file": attempt(_ct.edit_file, free, path=str(outside / "nota.txt"),
+                                 old_string="esterno", new_string="modificato"),
+            "multi_edit": attempt(_ct.multi_edit, free, path=str(outside / "mod.py"),
+                                  edits=[{"old_string": "return 1", "new_string": "return 2"}]),
+            "move_path": attempt(_ct.move_path, free, src="dentro.txt", dst=str(outside / "uscito.txt")),
+        }
+        for label, out in done.items():
+            check(f"limite tolto: {label} scrive fuori dalla cartella di lavoro", out.startswith("✓"), out[:120])
+        check("limite tolto: i file sono davvero cambiati",
+              (outside / "nuovo.txt").read_text(encoding="utf-8") == "x\n"
+              and "modificato" in (outside / "nota.txt").read_text(encoding="utf-8")
+              and "return 2" in (outside / "mod.py").read_text(encoding="utf-8")
+              and (outside / "uscito.txt").exists() and not (root / "dentro.txt").exists())
+        report = free.checkpoints.rewind(convo, 1)
+        check("limite tolto: /rewind annulla anche le modifiche fatte fuori",
+              not (outside / "nuovo.txt").exists()
+              and (outside / "nota.txt").read_text(encoding="utf-8") == "contenuto esterno\n"
+              and "return 1" in (outside / "mod.py").read_text(encoding="utf-8")
+              and (root / "dentro.txt").exists() and not (outside / "uscito.txt").exists()
+              and report.failed == [], str(report))
+
+        # L'altro limite, per le esecuzioni non presidiate: anche le LETTURE restano
+        # nella cartella di lavoro. È ciò che dava il vecchio agente «coding», e chi
+        # lancia flair su una cartella di dati raccolti ci contava.
+        closed = ToolContext(cfg=cfg_for(root))
+        closed.cfg.confine_reads = True
+        closed.cfg.active.vision = True          # altrimenti view_image si ferma prima, sulla vista
+        blocked = {
+            "read_file": attempt(_ct.read_file, closed, path=str(outside / "nota.txt")),
+            "read_file che esce con `..`": attempt(_ct.read_file, closed, path=f"../{outside.name}/nota.txt"),
+            "list_directory": attempt(_ct.list_directory, closed, path=str(outside)),
+            "glob": attempt(_ct.glob, closed, pattern="*.txt", path=str(outside)),
+            "grep": attempt(_ct.grep, closed, pattern="esterno", path=str(outside)),
+            "repo_map": attempt(_ct.repo_map, closed, path=str(outside)),
+            "view_image": attempt(_ct.view_image, closed, path=str(outside / "foto.png")),
+            "search_files": attempt(_sys_tools.search_files, closed, query="nota", locations=[str(outside)]),
+            "open_path": attempt(_sys_tools.open_path, closed, path=str(outside)),
+        }
+        for label, out in blocked.items():
+            check(f"letture confinate: {label} fuori dalla cartella di lavoro è rifiutato",
+                  "outside the working directory" in out and "contenuto esterno" not in out
+                  and "esterna" not in out, out[:140])
+            check(f"letture confinate: {label}, il rifiuto nomina l'opzione delle letture",
+                  "Reading is confined" in out and "FLAIR_CONFINE_READS=false" in out
+                  and "FLAIR_CONFINE_WRITES" not in out, out[-120:])
+        check("letture confinate: dentro la cartella di lavoro si legge come sempre",
+              "contenuto interno" in attempt(_ct.read_file, closed, path="dentro.txt")
+              and "dentro.txt" in attempt(_ct.list_directory, closed)
+              and "dentro.txt" in attempt(_ct.glob, closed, pattern="*.txt")
+              and "dentro.txt" in attempt(_ct.grep, closed, pattern="interno"))
+        check("letture confinate: search_files, senza cartelle indicate, cerca nella cartella di lavoro",
+              "dentro.txt" in attempt(_sys_tools.search_files, closed, query="dentro"))
+        if linked:
+            link.symlink_to(outside, target_is_directory=True)
+            out = attempt(_ct.read_file, closed, path="scorciatoia/nota.txt")
+            check("letture confinate: un link simbolico non è una porta d'uscita",
+                  "outside the working directory" in out and "contenuto esterno" not in out, out[:120])
+            link.unlink()
+        closed_prompt = build(confine_reads=True).system_prompt
+        closed_cfg = cfg_for(root)
+        closed_cfg.confine_reads = True
+        closed_explorer = _explorer.build(closed_cfg, None).system_prompt
+        check("letture confinate: il prompt lo dice, all'agente e al sub-agente",
+              all("can read only inside this directory" in p and "read files anywhere" not in p
+                  for p in (closed_prompt, closed_explorer)))
+
+        # Il prompt dice la verità sul perimetro, in entrambi i casi.
+        confined_prompt, free_prompt = full.system_prompt, build(confine_writes=False).system_prompt
+        check("prompt: dice che si legge ovunque, con o senza limite",
+              all("You can read files anywhere on the computer" in p for p in (confined_prompt, free_prompt)))
+        check("prompt: col limite dice che le modifiche restano nella cartella di lavoro",
+              "limited to this directory" in confined_prompt and "can create and change files anywhere" not in confined_prompt)
+        check("prompt: senza limite dice che si può modificare ovunque, e non il contrario",
+              "can create and change files anywhere" in free_prompt and "limited to this directory" not in free_prompt)
+        explorer_prompt = _explorer.build(cfg_for(root), None).system_prompt
+        check("prompt: al sub-agente, che non scrive, non si parla di modifiche",
+              "limited to this directory" not in explorer_prompt and "can create and change files anywhere" not in explorer_prompt)
+
+        # ── 4. Qualunque cosa si chieda, il prefisso regge ───────────────────
+        fake = FakeProvider([
+            LLMResponse(tool_calls=[tc("get_datetime")], usage=Usage(total_tokens=1)),
+            LLMResponse(content="sono le dieci", usage=Usage(total_tokens=1)),
+            LLMResponse(tool_calls=[tc("read_file", path="mod.py")], usage=Usage(total_tokens=1)),
+            LLMResponse(tool_calls=[tc("search_files", query="nota", locations=[str(outside)])],
+                        usage=Usage(total_tokens=1)),
+            LLMResponse(content="ecco", usage=Usage(total_tokens=1)),
+            LLMResponse(content="va bene", usage=Usage(total_tokens=1)),
+        ])
+        (root / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        agent = main_agent.build(cfg_for(root), fake)
+        for task in ("che ore sono?", "spiega mod.py e trova la nota", "ok, procedi"):
+            agent.run(task)
+        check("prefisso: tre richieste di natura diversa, sei chiamate al modello", len(fake.seen) == 6,
+              str(len(fake.seen)))
+        check("prefisso: ogni richiesta estende la precedente (scrivania → codice → «ok»)",
+              all(b[:len(a)] == a for a, b in zip(fake.seen, fake.seen[1:], strict=False)))
+        check("prefisso: stesso system prompt in ogni richiesta",
+              len({m[0]["content"] for m in fake.seen}) == 1 and fake.seen[0][0]["role"] == "system")
+        check("prefisso: stesso elenco di tool in ogni richiesta",
+              all(c["tools"] == fake.calls[0]["tools"] for c in fake.calls) and bool(fake.calls[0]["tools"]))
+
+        # ── 5. Dalla riga di comando: nessun agente da scegliere ─────────────
+        cfg = cfg_for(root)
+        cfg.session_dir = sessions
+        cli = CLI(cfg)
+        cli.console = _Console(file=io.StringIO(), width=200)
+        check("CLI: un solo agente, nessuna tabella di agenti né «ultimo agente»",
+              cli.agent.name == "main" and not hasattr(cli, "agents") and not hasattr(cli, "last_agent"))
+        prov = FakeProvider([LLMResponse(content="uno"), LLMResponse(content="due")])
+        cli.agent.provider = cli.provider = prov
+        before = cli.agent
+        cli.run_task("apri il browser")
+        cli.run_task("ora sistema il bug in mod.py")
+        check("CLI: due richieste di natura diversa restano sullo stesso agente",
+              cli.agent is before and prov.seen[1][:len(prov.seen[0])] == prov.seen[0])
+        # Al cancello di approvazione l'anteprima del diff segue lo stesso perimetro.
+        def preview_text(session, name: str, **args) -> str:
+            panel = session._preview(name, args)
+            if panel is None:
+                return ""
+            sink = _Console(file=io.StringIO(), width=200)
+            sink.print(panel)
+            return sink.file.getvalue()
+
+        outside_edit = {"path": str(outside / "nota.txt"), "old_string": "esterno", "new_string": "CAMBIATO"}
+        check("conferma: dentro la cartella di lavoro l'anteprima mostra il diff",
+              "CAMBIATO" in preview_text(cli, "edit_file", path="mod.py", old_string="x = 1", new_string="CAMBIATO"))
+        check("conferma: col limite, di una scrittura esterna non c'è nulla da mostrare (sarà rifiutata)",
+              preview_text(cli, "edit_file", **outside_edit) == "")
+        free_cfg = cfg_for(root)
+        free_cfg.confine_writes = False
+        free_cli = CLI(free_cfg)
+        check("conferma: tolto il limite, l'anteprima mostra il diff anche di un file esterno",
+              "CAMBIATO" in preview_text(free_cli, "edit_file", **outside_edit)
+              and "nuovo contenuto" in preview_text(free_cli, "write_file", path=str(outside / "z.txt"),
+                                                    content="nuovo contenuto\n"))
+
+        err = io.StringIO()
+        try:
+            with _ctx.redirect_stderr(err):
+                _build_parser().parse_args(["--agent", "coding", "-p", "x"])
+            rejected = False
+        except SystemExit:
+            rejected = True
+        check("CLI: --agent non esiste più", rejected and "--agent" in err.getvalue(), err.getvalue()[-120:])
+
+        # Una sessione salvata dalla versione a due agenti si riprende com'è.
+        SessionStore(sessions).save("vecchia", {
+            "last_agent": "general",
+            "conversation": {"messages": [{"role": "user", "content": "ciao"},
+                                          {"role": "assistant", "content": "salve"}],
+                             "usage": {}, "cache_breaks": 0}})
+        check("sessione: un salvataggio della versione a due agenti si carica",
+              cli._load_session("vecchia") is True
+              and [m["content"] for m in cli.convo.messages] == ["ciao", "salve"])
+        cli._save_session()
+        resaved = json_module.loads((sessions / "vecchia.json").read_text(encoding="utf-8"))
+        check("sessione: risalvata, non porta più il nome di un agente",
+              "last_agent" not in resaved and len(resaved["conversation"]["messages"]) == 2, str(list(resaved)))
+    finally:
+        _os.chdir(cwd)
+        for key in env_keys:
+            _os.environ.pop(key, None)
+        _os.environ.update(saved_env)
+        for folder in (root, outside, sessions):
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 # ── 7. gate di approvazione ───────────────────────────────────────────────────
@@ -340,7 +724,7 @@ def test_approval_gate():
         LLMResponse(tool_calls=[tc("write_file", path="f.py", content="HACKED\n")], usage=Usage(total_tokens=1)),
         LLMResponse(content="ok, annullato", usage=Usage(total_tokens=1)),
     ])
-    agent = general_agent.build(cfg, fake, approve=lambda name, args: False)  # nega sempre
+    agent = main_agent.build(cfg, fake, approve=lambda name, args: False)  # nega sempre
     agent.run("scrivi")
     check("approval: edit distruttivo negato non scrive", (root / "f.py").read_text() == "a=1\n")
     tmsg = [m for m in agent.messages if m["role"] == "tool"][0]["content"]
@@ -511,7 +895,7 @@ def test_compaction():
         LLMResponse(content="RIASSUNTO DEL LAVORO", usage=Usage(prompt_tokens=10, total_tokens=10)),  # chiamata di sintesi
         LLMResponse(content="completato", usage=Usage(prompt_tokens=10, total_tokens=10)),
     ])
-    agent = general_agent.build(cfg, fake, on_compact=lambda b, a: compacted.update(before=b, after=a))
+    agent = main_agent.build(cfg, fake, on_compact=lambda b, a: compacted.update(before=b, after=a))
     res = agent.run("task lungo")
 
     check("compaction: termina done", res.stopped_reason == "done", res.stopped_reason)
@@ -526,7 +910,7 @@ def test_compaction():
 
 def test_safe_split():
     cfg = cfg_for(Path("."))
-    agent = general_agent.build(cfg, FakeProvider([]))
+    agent = main_agent.build(cfg, FakeProvider([]))
     # La storia condivisa NON contiene il system prompt (lo antepone l'agente).
     agent.convo.messages = [
         {"role": "user", "content": "u1"},
@@ -552,7 +936,7 @@ def test_overflow_retry():
         LLMResponse(content="riassunto", usage=Usage(total_tokens=5)),  # 2) sintesi della compaction
         LLMResponse(content="ripreso dopo compaction", usage=Usage(total_tokens=5)),  # 3) retry
     ])
-    agent = general_agent.build(cfg, fake)
+    agent = main_agent.build(cfg, fake)
     # conversazione pregressa così che la compaction abbia qualcosa da comprimere
     agent.convo.messages += [
         {"role": "user", "content": "prima"},
@@ -644,14 +1028,14 @@ def test_session_persistence():
     cfg = cfg_for(root)
     cfg.session_dir = root / "sessions"
     prov = SimpleNamespace()
-    agent = coding_agent.build(cfg, prov)
+    agent = main_agent.build(cfg, prov)
     agent.convo.messages.append({"role": "user", "content": "ciao"})
     agent.convo.messages.append({"role": "assistant", "content": "ciao a te"})
     agent.convo.total_usage = Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120,
                                     cache_hit_tokens=50, cache_miss_tokens=50, reasoning_tokens=5)
 
     store = SessionStore(cfg.session_dir)
-    path = store.save("lavoro", {"last_agent": "coding", "conversation": agent.convo.dump()})
+    path = store.save("lavoro", {"revision": 1, "conversation": agent.convo.dump()})
     check("sessione: salvataggio crea file", path is not None and path.exists())
     check("sessione: exists()", store.exists("lavoro"))
     check("sessione: latest()", store.latest() == "lavoro")
@@ -660,11 +1044,11 @@ def test_session_persistence():
     _json.loads(path.read_text(encoding="utf-8"))
     leftovers = [p.name for p in cfg.session_dir.iterdir() if p.suffix == ".tmp"]
     check("sessione: scrittura atomica senza .tmp residui", not leftovers, str(leftovers))
-    store.save("lavoro", {"last_agent": "general", "conversation": agent.convo.dump()})  # sovrascrittura
+    store.save("lavoro", {"revision": 2, "conversation": agent.convo.dump()})  # sovrascrittura
     check("sessione: sovrascrittura atomica ancora valida",
-          _json.loads(path.read_text(encoding="utf-8")).get("last_agent") == "general")
+          _json.loads(path.read_text(encoding="utf-8")).get("revision") == 2)
 
-    agent2 = coding_agent.build(cfg, prov)
+    agent2 = main_agent.build(cfg, prov)
     state = store.load("lavoro")
     agent2.convo.load(state["conversation"])
     check("sessione: messaggi ripristinati",
@@ -682,7 +1066,6 @@ def test_cli_session_roundtrip():
     cfg.session_dir = root / "sessions"
     cli = CLI(cfg)
     cli.convo.messages.append({"role": "user", "content": "ricordami"})
-    cli.last_agent = "general"
     cli.session_name = "s1"
     cli._save_session()
 
@@ -690,7 +1073,6 @@ def test_cli_session_roundtrip():
     check("cli sessione: load ok", cli2._load_session("s1"))
     check("cli sessione: messaggio presente",
           any(m.get("content") == "ricordami" for m in cli2.convo.messages))
-    check("cli sessione: last_agent ripreso", cli2.last_agent == "general")
 
 
 def test_multi_edit():
@@ -752,7 +1134,7 @@ def test_runtime_switch_and_context():
     check("switch: factory openai", isinstance(create_provider(cfg), OpenAIProvider) and cfg.active is cfg.openai)
 
     prov = SimpleNamespace()
-    agent = coding_agent.build(cfg, prov)
+    agent = main_agent.build(cfg, prov)
     agent.convo.messages.append({"role": "user", "content": "x" * 4000})
     tokens, frac = agent.context_fill()
     check("contesto: tokens>0", tokens > 0)
@@ -825,29 +1207,31 @@ def test_streaming_reasoning_order():
     check("stream OpenAI: reasoning nel resp", resp3.reasoning == "penso (oa) ancora" and resp3.content == "Risposta OA")
 
 
-def test_system_write_edit():
-    from flair.tools import system as st
+def test_write_edit_absolute_paths():
+    """write_file/edit_file con percorsi ASSOLUTI (dentro la cartella di lavoro): è la
+    forma che un modello usa spesso quando l'utente gli indica un file per esteso."""
+    from flair.tools import coding as ct
     root = Path(tempfile.gettempdir(), "flair_sys_we").resolve()
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True)
     ctx = ToolContext(cfg=cfg_for(root))
     target = root / "REPORT.md"
 
-    out = st.write_file(ctx, path=str(target), content="# Titolo\n\nCorpo.\n")
-    check("system write_file: crea", target.exists() and "Created" in out)
-    check("system write_file: contenuto", target.read_text() == "# Titolo\n\nCorpo.\n")
-    out = st.write_file(ctx, path=str(target), content="nuovo")
-    check("system write_file: sovrascrive", "Overwrote" in out and target.read_text() == "nuovo")
+    out = ct.write_file(ctx, path=str(target), content="# Titolo\n\nCorpo.\n")
+    check("write_file assoluto: crea", target.exists() and "Created" in out)
+    check("write_file assoluto: contenuto", target.read_text() == "# Titolo\n\nCorpo.\n")
+    out = ct.write_file(ctx, path=str(target), content="nuovo")
+    check("write_file assoluto: sovrascrive", "Overwrote" in out and target.read_text() == "nuovo")
 
     nested = root / "a" / "b" / "c.txt"
-    st.write_file(ctx, path=str(nested), content="ok")
-    check("system write_file: crea cartelle mancanti", nested.exists())
+    ct.write_file(ctx, path=str(nested), content="ok")
+    check("write_file assoluto: crea cartelle mancanti", nested.exists())
 
     target.write_text("alpha\nbeta\n")
-    out = st.edit_file(ctx, path=str(target), old_string="beta", new_string="gamma")
-    check("system edit_file: modifica", target.read_text() == "alpha\ngamma\n" and out.startswith("✓"))
-    out = st.edit_file(ctx, path=str(root / "nope.md"), old_string="x", new_string="y")
-    check("system edit_file: file inesistente", out.startswith("❌"))
+    out = ct.edit_file(ctx, path=str(target), old_string="beta", new_string="gamma")
+    check("edit_file assoluto: modifica", target.read_text() == "alpha\ngamma\n" and out.startswith("✓"))
+    out = ct.edit_file(ctx, path=str(root / "nope.md"), old_string="x", new_string="y")
+    check("edit_file assoluto: file inesistente", out.startswith("❌"))
 
 
 def test_cli_always_per_tool():
@@ -895,7 +1279,7 @@ def test_help_renders():
     cli.console = Console(file=_io.StringIO(), width=100)
     cli._print_help()
     out = cli.console.file.getvalue()
-    for token in ("/code", "/do", "/provider", "/model", "/think-model", "/compact",
+    for token in ("/think", "/tools", "/provider", "/model", "/think-model", "/compact",
                   "/save", "/load", "/sessions", "/reset", "/root", "exit"):
         check(f"help: contiene {token}", token in out, out[:200])
     check("help: argomenti opzionali [nome] mostrati", "[name]" in out and "<task>" in out, out[:400])
@@ -916,7 +1300,7 @@ def test_stop_flow():
         ], usage=Usage(total_tokens=1)),
         LLMResponse(content="non dovrei arrivare qui", usage=Usage(total_tokens=1)),
     ])
-    agent = coding_agent.build(cfg, fake, approve=lambda name, args: "stop")
+    agent = main_agent.build(cfg, fake, approve=lambda name, args: "stop")
     res = agent.run("scrivi due file")
 
     check("stop: stopped_reason = stopped", res.stopped_reason == "stopped", res.stopped_reason)
@@ -938,7 +1322,7 @@ def test_keyboard_interrupt_during_model_call():
     # valida. Nessun tool_call è stato emesso, quindi niente da "richiudere".
     cfg = cfg_for(Path("."))
     fake = FakeProvider([KeyboardInterrupt()])
-    agent = coding_agent.build(cfg, fake)
+    agent = main_agent.build(cfg, fake)
     res = agent.run("fai un check")
     check("ctrl-c (modello): stopped_reason = stopped", res.stopped_reason == "stopped", res.stopped_reason)
     check("ctrl-c (modello): chiamata tentata", fake.i == 1, fake.i)
@@ -974,7 +1358,7 @@ def test_keyboard_interrupt_mid_tools():
 
     def _ctrl_c(_name, _args):
         raise KeyboardInterrupt
-    agent = coding_agent.build(cfg, fake, approve=_ctrl_c)
+    agent = main_agent.build(cfg, fake, approve=_ctrl_c)
     res = agent.run("scrivi due file")
     check("ctrl-c (tool): stopped_reason = stopped", res.stopped_reason == "stopped", res.stopped_reason)
     check("ctrl-c (tool): nessun file scritto", (root / "a.py").read_text() == "x\n" and not (root / "b.py").exists())
@@ -1133,26 +1517,47 @@ def test_run_once_exit_codes():
 
 
 def test_tools_command():
-    # D1: /tools elenca i tool dell'agente attivo senza errori.
+    # D1: /tools elenca i tool dell'agente, e dice cosa NON c'è in questa sessione.
     import io as _io
 
     from rich.console import Console
 
     from flair.cli import CLI
+
+    def shown(**overrides) -> str:
+        cfg = cfg_for(Path("."))
+        for key, value in overrides.items():
+            setattr(cfg, key, value)
+        other = CLI(cfg)
+        other.console = Console(file=_io.StringIO(), width=400)
+        other._print_tools()
+        return " ".join(other.console.file.getvalue().split())
+
     cli = CLI(cfg_for(Path(".")))
     cli.console = Console(file=_io.StringIO())
 
-    names = [n for n, _ in cli.agents["general"].toolset.catalog()]
-    check("D1: catalog espone i nomi dei tool", "search_files" in names and "web_search" in names, names)
-    coding_names = [n for n, _ in cli.agents["coding"].toolset.catalog()]
-    check("D1: catalog coding ha codice + web, non i tool desktop",
-          "grep" in coding_names and "web_search" in coding_names and "search_files" not in coding_names,
-          coding_names)
+    names = [n for n, _ in cli.agent.toolset.catalog()]
+    check("D1: catalog espone i tool di ogni famiglia (codice, scrivania, web)",
+          {"grep", "search_files", "web_search"} <= set(names), names)
 
-    cli.last_agent = "coding"
     cli._print_tools()  # non deve sollevare
     out = cli.console.file.getvalue()
-    check("D1: _print_tools mostra un tool del coding", "grep" in out, out[:200])
+    check("D1: _print_tools mostra i tool dell'agente", "grep" in out and "open_url" in out, out[:200])
+
+    full = shown()
+    check("D1: a sessione completa dice quanti sono e fin dove arrivano le modifiche",
+          f"{len(names)} tools · file changes stay inside the working directory" in full
+          and "not in this session" not in full, full[-200:])
+    lean = shown(desktop_tools=False, confine_writes=False)
+    check("D1: un gruppo spento compare fra ciò che manca, e il perimetro è quello vero",
+          "file changes are allowed anywhere · not in this session: clipboard_get, clipboard_set, "
+          "open_application, open_path, open_url, search_files" in lean, lean[-240:])
+    check("D1: le letture confinate sono dichiarate",
+          "reads confined to the working directory · file changes stay inside" in shown(confine_reads=True))
+    read_only = shown(read_only=True)
+    check("D1: in sola lettura non si parla di modifiche, e i tool tolti sono elencati",
+          "file changes" not in read_only and "not in this session:" in read_only
+          and "write_file" in read_only.split("not in this session:")[1], read_only[-240:])
 
 
 def test_cli_approve_stop_and_yes():
@@ -1326,13 +1731,13 @@ def test_powershell_temp_cleanup():
     # 3) PowerShell assente: il tool risponde con errore pulito, niente crash. Forziamo
     #    l'assenza (FileNotFoundError) così il test è deterministico su OGNI piattaforma —
     #    anche dove PowerShell/pwsh È installato, es. i runner CI Linux.
-    from flair.tools import system as st
+    from flair.tools import coding as ct
 
     def fake_missing(args, **kw):
         raise FileNotFoundError(2, "No such file or directory", args[0])
     shell.run_bounded = fake_missing
     try:
-        out = st.run_powershell(ToolContext(cfg=cfg_for(Path("."))), script="Write-Output hi", timeout=5)
+        out = ct.run_powershell(ToolContext(cfg=cfg_for(Path("."))), script="Write-Output hi", timeout=5)
     finally:
         shell.run_bounded = real_run
     check("ps cleanup: errore pulito se PowerShell assente", out.startswith("❌"), out)
@@ -1341,70 +1746,45 @@ def test_powershell_temp_cleanup():
 # ── 17. schemi tool senza drift ───────────────────────────────────────────────
 
 def test_tool_schemas():
-    from flair.core.tool import Toolset
+    from flair.core.tool import Tool, Toolset
     from flair.tools import coding as ct
     from flair.tools import system as st
     from flair.tools import web as wt
     for mod in (ct, st, wt):
-        ts = Toolset(mod.TOOLS)
+        # OGNI tool definito nel modulo, non solo quelli di un elenco: così sono coperti
+        # anche i gruppi facoltativi (desktop) e run_powershell.
+        ts = Toolset([t for t in vars(mod).values() if isinstance(t, Tool)])
         for s in ts.schemas():
             fn = s["function"]
             check(f"schema {mod.__name__}:{fn['name']}",
                   "name" in fn and "description" in fn and "parameters" in fn and ts.get(fn["name"]) is not None)
 
 
-# ── Memoria condivisa tra i due agenti ────────────────────────────────────────
+# ── La conversazione appartiene alla sessione, non all'agente ─────────────────
 
-def test_shared_memory():
+def test_conversation_outlives_agent():
+    """La Conversation è separata dall'Agent: quando l'agente viene ricostruito (/root)
+    la storia resta, e il system prompt — che NON sta nella conversazione — si rinnova."""
     cfg = cfg_for(Path("."))
     convo = Conversation()
-    coding = coding_agent.build(
+    first = main_agent.build(
         cfg, FakeProvider([LLMResponse(content="fatto", usage=Usage(total_tokens=3))]),
         conversation=convo)
-    general = general_agent.build(
+    first.run("ricorda: il progetto si chiama Zeta")
+    rebuilt = main_agent.build(
         cfg, FakeProvider([LLMResponse(content="ok", usage=Usage(total_tokens=3))]),
         conversation=convo)
 
-    # un turno svolto sul coding deve essere visibile al general: stessa memoria
-    coding.run("ricorda: il progetto si chiama Zeta")
-    check("memoria condivisa: stesso oggetto Conversation", general.convo is coding.convo)
-    check("memoria condivisa: general vede il turno di coding",
-          any("Zeta" in (m.get("content") or "") for m in general.convo.messages))
+    check("conversazione: stesso oggetto dopo la ricostruzione", rebuilt.convo is first.convo)
+    check("conversazione: l'agente ricostruito vede il turno precedente",
+          any("Zeta" in (m.get("content") or "") for m in rebuilt.convo.messages))
+    check("conversazione: il system prompt non è nella storia",
+          rebuilt.messages[0]["role"] == "system"
+          and all(m["role"] != "system" for m in convo.messages))
+    check("conversazione: coda identica", first.messages[1:] == rebuilt.messages[1:])
 
-    # ogni agente antepone il PROPRIO system prompt, ma la coda è identica
-    check("memoria condivisa: system prompt per-agente",
-          coding.messages[0]["role"] == "system"
-          and coding.messages[0]["content"] != general.messages[0]["content"])
-    check("memoria condivisa: coda identica", coding.messages[1:] == general.messages[1:])
-
-    # reset da un agente azzera la conversazione condivisa
-    general.reset()
-    check("memoria condivisa: reset comune", coding.convo.messages == [])
-
-
-# ── Router via LLM (decisione primaria) + fallback euristico ──────────────────
-
-def test_router_llm():
-    # L'LLM è il decisore: vince anche quando l'euristica direbbe altro.
-    p_cod = FakeProvider([LLMResponse(content="coding", usage=Usage(total_tokens=1))])
-    check("router LLM: sceglie coding", router.classify("apri il browser", p_cod, last_agent="general") == "coding")
-    check("router LLM: una sola chiamata economica",
-          len(p_cod.calls) == 1 and p_cod.calls[0]["max_tokens"] == 2 and p_cod.calls[0]["think"] is False)
-
-    p_gen = FakeProvider([LLMResponse(content="general", usage=Usage(total_tokens=1))])
-    check("router LLM: sceglie general", router.classify("rifattorizza main.py", p_gen) == "general")
-
-    # Risposta inattesa dell'LLM → ripiega sull'euristica (non sull'azzardo).
-    p_junk = FakeProvider([LLMResponse(content="boh", usage=Usage(total_tokens=1))])
-    check("router LLM: risposta inattesa → euristica",
-          router.classify("rifattorizza la funzione in main.py", p_junk) == "coding")
-
-    # Provider che esplode (offline) → fallback euristico, nessun crash.
-    class _Boom:
-        def complete(self, *a, **k):
-            raise RuntimeError("offline")
-    check("router LLM: errore di rete → euristica",
-          router.classify("aprimi youtube nel browser", _Boom()) == "general")
+    rebuilt.reset()
+    check("conversazione: reset comune", first.convo.messages == [])
 
 
 # ── Compaction: pairing tool_call/tool sempre valido (anche su due passaggi) ──
@@ -1432,7 +1812,7 @@ def test_compaction_valid_pairing():
         LLMResponse(content="RIASSUNTO-1", usage=Usage(total_tokens=5)),
         LLMResponse(content="RIASSUNTO-2", usage=Usage(total_tokens=5)),
     ])
-    agent = coding_agent.build(cfg, fake)
+    agent = main_agent.build(cfg, fake)
     agent.convo.messages = [
         {"role": "user", "content": "task"},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
@@ -1561,8 +1941,8 @@ def test_root_chdir():
         check("root: la CWD del processo segue la root", Path(os.getcwd()).resolve() == target, os.getcwd())
         check("root: cfg.root aggiornata", cli.cfg.root == target)
         check("root: coding ricostruito ma memoria condivisa preservata",
-              cli.agents["coding"].convo is before_convo
-              and any(m.get("content") == "memoria" for m in cli.agents["coding"].convo.messages))
+              cli.agent.convo is before_convo
+              and any(m.get("content") == "memoria" for m in cli.agent.convo.messages))
     finally:
         os.chdir(old_cwd)
         shutil.rmtree(target, ignore_errors=True)
@@ -1606,7 +1986,7 @@ def test_truncated_args_guidance():
 
     root = Path(tempfile.mkdtemp(prefix="flair_raw_")).resolve()
     try:
-        agent = general_agent.build(cfg_for(root), FakeProvider([]))
+        agent = main_agent.build(cfg_for(root), FakeProvider([]))
         # parse_tool_args ripiega su {"_raw": ...} quando gli argomenti sono troncati.
         out, ok = agent._run_tool(ToolCall(id="x", name="write_file", arguments={"_raw": '{"path":"a"'}), {})
         check("troncamento: errore azionabile, non eseguito", ok is False and out.startswith("❌"))
@@ -1628,7 +2008,7 @@ def test_finish_reason_truncation_note():
     cwd = _os.getcwd()
     try:
         # Livello agente: il troncamento è un FLAG; il contenuto resta pulito.
-        agent = general_agent.build(cfg_for(root), FakeProvider([
+        agent = main_agent.build(cfg_for(root), FakeProvider([
             LLMResponse(content="risposta a metà", finish_reason="length", usage=Usage(total_tokens=5)),
         ]))
         res = agent.run("scrivimi qualcosa di lungo")
@@ -1644,13 +2024,13 @@ def test_finish_reason_truncation_note():
         cli = CLI(cfg_for(root))
         cli.console = Console(file=_io.StringIO())
         cli.cfg.stream = True
-        cli.agents["general"] = general_agent.build(cli.cfg, FakeProvider([
+        cli.agent = main_agent.build(cli.cfg, FakeProvider([
             LLMResponse(content="risposta a metà", finish_reason="length", usage=Usage(total_tokens=5)),
         ]))
         saved_stdout = sys.stdout
         sys.stdout = _io.StringIO()   # in streaming i delta vanno su stdout: zittiscili
         try:
-            cli.run_task("dimmi tutto", agent_key="general")
+            cli.run_task("dimmi tutto")
         finally:
             sys.stdout = saved_stdout
         out = cli.console.file.getvalue()
@@ -1659,7 +2039,7 @@ def test_finish_reason_truncation_note():
         # Caso ragionamento-a-vuoto: troncato MA contenuto vuoto (tutto il budget nel
         # reasoning). Niente marcatore "RIPRENDI" (inutile e si accumulerebbe), e la CLI
         # dà la guida giusta (alza FLAIR_MAX_TOKENS / niente --think), non "continua".
-        agent2 = general_agent.build(cfg_for(root), FakeProvider([
+        agent2 = main_agent.build(cfg_for(root), FakeProvider([
             LLMResponse(content="", finish_reason="length", usage=Usage(total_tokens=5, reasoning_tokens=5)),
         ]))
         res2 = agent2.run("ragiona tantissimo")
@@ -1669,10 +2049,10 @@ def test_finish_reason_truncation_note():
         cli2 = CLI(cfg_for(root))
         cli2.console = Console(file=_io.StringIO())
         cli2.cfg.stream = False
-        cli2.agents["general"] = general_agent.build(cli2.cfg, FakeProvider([
+        cli2.agent = main_agent.build(cli2.cfg, FakeProvider([
             LLMResponse(content="", finish_reason="length", usage=Usage(total_tokens=5, reasoning_tokens=5)),
         ]))
-        cli2.run_task("ragiona tantissimo", agent_key="general")
+        cli2.run_task("ragiona tantissimo")
         out2 = cli2.console.file.getvalue()
         check("finish_reason: guida diversa per ragionamento-a-vuoto",
               "FLAIR_MAX_TOKENS" in out2 and "No answer" in out2, out2[-200:])
@@ -1861,7 +2241,7 @@ def test_explore_usage_accounting():
         LLMResponse(content="X è in foo.py:10", usage=U(900, 850, 50)),
         LLMResponse(content="Trovato: foo.py:10", usage=U(260, 230, 30)),
     ])
-    agent = coding_agent.build(cfg, prov, conversation=convo)
+    agent = main_agent.build(cfg, prov, conversation=convo)
     result = agent.run("trova X")
 
     check("explore accounting: il turno include i token del sub-agente",
@@ -1892,7 +2272,7 @@ def test_evals_harness():
     names = set()
     for t in mod.TASKS:
         check(f"evals: task '{t.name}' ben formato",
-              callable(t.setup) and callable(t.check) and bool(t.prompt) and t.agent in ("coding", "general"))
+              callable(t.setup) and callable(t.check) and bool(t.prompt))
         names.add(t.name)
     check("evals: nomi dei task univoci", len(names) == len(mod.TASKS))
 
@@ -1915,7 +2295,7 @@ def test_explore_usage_on_stop():
         LLMResponse(content="X è in foo.py:10", usage=U(900)),   # risposta del sub-agente
     ])
     convo = Conversation()
-    agent = coding_agent.build(cfg, prov, conversation=convo,
+    agent = main_agent.build(cfg, prov, conversation=convo,
                                approve=lambda name, args: "stop")
     result = agent.run("trova X e scrivilo in x.txt")
 
@@ -1926,23 +2306,6 @@ def test_explore_usage_on_stop():
           convo.total_usage.total_tokens == result.usage.total_tokens, str(convo.total_usage))
     check("fold su stop: delegated_usage azzerato (niente doppi conteggi dopo)",
           agent.ctx.delegated_usage.total_tokens == 0, str(agent.ctx.delegated_usage))
-
-
-def test_router_usage_accounting():
-    """La chiamata del router è costo reale: con una Conversation va sommata al totale."""
-    from flair.core import router
-    from flair.core.agent import Conversation
-
-    convo = Conversation()
-    prov = FakeProvider([LLMResponse(content="coding", usage=Usage(prompt_tokens=160, total_tokens=162))])
-    key = router.classify("sistemami questo bug nel modulo auth", prov, None, convo=convo)
-    check("router accounting: classificazione corretta", key == "coding", key)
-    check("router accounting: usage sommato alla sessione",
-          convo.total_usage.total_tokens == 162, str(convo.total_usage))
-    # Senza convo: comportamento invariato (nessun errore, nessun accounting).
-    prov2 = FakeProvider([LLMResponse(content="general", usage=Usage(total_tokens=5))])
-    check("router accounting: senza convo funziona come prima",
-          router.classify("che ore sono?", prov2, None) == "general")
 
 
 def test_plan_tool():
@@ -1969,14 +2332,11 @@ def test_plan_tool():
     over = plan_mod.plan(ctx, steps=[f"passo {i}" for i in range(40)])
     check("plan: tetto sui passi", "over the" in over and "consolidate" in over and over.count("○") == 30, over)
 
-    # Cablaggio: plan nel coding agent, NON in explorer/general.
-    from flair.agents import coding as ca
+    # Cablaggio: plan nell'agente, NON nel sub-agente esploratore.
     from flair.agents import explorer as ea
-    from flair.agents import general as ga
     names = lambda a: {s["function"]["name"] for s in a.toolset.schemas()}  # noqa: E731
-    check("plan: nel coding agent", "plan" in names(ca.build(cfg, FakeProvider([]))))
+    check("plan: nell'agente", "plan" in names(main_agent.build(cfg, FakeProvider([]))))
     check("plan: NON nell'explorer", "plan" not in names(ea.build(cfg, FakeProvider([]))))
-    check("plan: NON nel general", "plan" not in names(ga.build(cfg, FakeProvider([]))))
 
 
 def _tool_msg(call_id: str, content: str) -> dict:
@@ -2060,7 +2420,7 @@ def test_prune_in_agent():
     convo = Conversation()
     convo.messages = history()
     convo.last_prompt_tokens = 3500    # sopra soglia
-    agent = coding_agent.build(cfg, prov, conversation=convo, on_prune=pruned_counts.append)
+    agent = main_agent.build(cfg, prov, conversation=convo, on_prune=pruned_counts.append)
     agent._maybe_compact()
     check("prune agent: ha potato (callback)", pruned_counts == [1], str(pruned_counts))
     check("prune agent: stub in contesto", convo.messages[2]["content"] == prune.STUB)
@@ -2076,7 +2436,7 @@ def test_prune_in_agent():
     prov2 = FakeProvider([])
     convo2 = Conversation()
     convo2.messages = history()
-    agent2 = coding_agent.build(cfg2, prov2, conversation=convo2)
+    agent2 = main_agent.build(cfg2, prov2, conversation=convo2)
     check("prune agent: compact() manuale → True con la sola potatura", agent2.compact() is True)
     check("prune agent: compact() manuale non ha riassunto (storia corta)", len(prov2.calls) == 0)
 
@@ -2089,47 +2449,10 @@ def test_prune_in_agent():
     convo3 = Conversation()
     convo3.messages = history()
     convo3.last_prompt_tokens = 3500
-    agent3 = coding_agent.build(cfg3, prov3, conversation=convo3)
+    agent3 = main_agent.build(cfg3, prov3, conversation=convo3)
     agent3._maybe_compact()
     check("prune agent: kill-switch → niente stub", all(m.get("content") != prune.STUB for m in convo3.messages))
     check("prune agent: kill-switch → riassunto LLM eseguito", len(prov3.calls) == 1, str(prov3.calls))
-
-
-def test_router_continuation():
-    """Le continuazioni nude restano sull'current agent SENZA chiamata LLM (è il
-    misroute visto dal vivo: 'Procedi.' instradato a general a metà task coding)."""
-    from flair.core import router
-    from flair.core.agent import Conversation
-
-    # 1) Continuazioni nude → sticky deterministico, provider MAI chiamato.
-    for text, last in [("Procedi.", "coding"), ("vai", "coding"), ("Ok, continua pure!", "coding"),
-                       ("sì grazie, procedi", "coding"), ("go ahead", "coding"), ("do it", "coding"),
-                       ("va bene così", "general"), ("riprova", "general"), ("Avanti.", "general")]:
-        prov = FakeProvider([])
-        convo = Conversation()
-        got = router.classify(text, prov, last, convo=convo)
-        check(f"router continuazione: {text!r} resta su {last}", got == last, got)
-        check(f"router continuazione: {text!r} senza chiamata LLM", prov.calls == [], str(prov.calls))
-        check(f"router continuazione: {text!r} nessun usage aggiunto", convo.total_usage.total_tokens == 0)
-
-    # 2) Controesempi: contenuto reale → routing normale (LLM consultato).
-    for text, last in [("vai su google e cerca le notizie", "coding"),
-                       ("procedi con il refactor del modulo auth", "general"),
-                       ("ok ma prima dimmi che ore sono", "coding")]:
-        prov = FakeProvider([LLMResponse(content="general", usage=Usage(total_tokens=3))])
-        got = router.classify(text, prov, last)
-        check(f"router continuazione: {text!r} NON corto-circuitato", len(prov.calls) == 1, str(prov.calls))
-
-    # 3) Senza last_agent (primo messaggio) niente sticky: si instrada normalmente.
-    prov = FakeProvider([LLMResponse(content="coding", usage=Usage(total_tokens=3))])
-    got = router.classify("procedi", prov, None)
-    check("router continuazione: primo messaggio → LLM consultato", len(prov.calls) == 1 and got == "coding")
-
-    # 4) Messaggio lungo di soli filler → oltre il limite, niente corto-circuito.
-    long_filler = "ok " * 20
-    prov = FakeProvider([LLMResponse(content="general", usage=Usage(total_tokens=3))])
-    router.classify(long_filler, prov, "coding")
-    check("router continuazione: oltre 40 char → routing normale", len(prov.calls) == 1)
 
 
 def test_budget_abort():
@@ -2151,7 +2474,7 @@ def test_budget_abort():
         LLMResponse(content="non dovrei arrivare qui", usage=U(100, 10)),
     ])
     convo = Conversation()
-    agent = coding_agent.build(cfg, prov, conversation=convo)
+    agent = main_agent.build(cfg, prov, conversation=convo)
     result = agent.run("compito lungo")
     check("budget: stop con reason 'budget'", result.stopped_reason == "budget", result.stopped_reason)
     check("budget: una sola chiamata al modello", len(prov.calls) == 1, str(prov.calls))
@@ -2163,42 +2486,37 @@ def test_budget_abort():
         LLMResponse(tool_calls=[tc("read_file", path="a.py")], usage=U(100_000, 10_000)),
         LLMResponse(content="ok finito", usage=U(50, 5)),
     ])
-    agent2 = coding_agent.build(cfg2, prov2, conversation=Conversation())
+    agent2 = main_agent.build(cfg2, prov2, conversation=Conversation())
     res2 = agent2.run("compito lungo")
     check("budget off: arriva a done", res2.stopped_reason == "done", res2.stopped_reason)
 
 
 def test_read_only_mode():
-    """read_only filtra i tool distruttivi dai due agenti; explorer è già read-only."""
+    """read_only toglie all'agente i tool distruttivi; explorer è già read-only."""
     cfg = cfg_for(Path("."))
     cfg.read_only = True
     names = lambda a: {s["function"]["name"] for s in a.toolset.schemas()}  # noqa: E731
 
-    cnames = names(coding_agent.build(cfg, FakeProvider([])))
-    for dest in ("write_file", "edit_file", "multi_edit", "run_command"):
-        check(f"read-only coding: {dest} assente", dest not in cnames, dest)
-    for ro in ("read_file", "grep", "repo_map", "explore", "plan"):
-        check(f"read-only coding: {ro} presente", ro in cnames, ro)
-
-    gnames = names(general_agent.build(cfg, FakeProvider([])))
-    for dest in ("write_file", "edit_file", "run_command", "run_powershell"):
-        check(f"read-only general: {dest} assente", dest not in gnames, dest)
-    for ro in ("search_files", "read_file", "list_directory", "web_search"):
-        check(f"read-only general: {ro} presente", ro in gnames, ro)
+    ro_names = names(main_agent.build(cfg, FakeProvider([])))
+    for dest in ("write_file", "edit_file", "multi_edit", "move_path", "run_command", "run_powershell"):
+        check(f"read-only: {dest} assente", dest not in ro_names, dest)
+    for ro in ("read_file", "list_directory", "grep", "repo_map", "search_files", "web_search",
+               "explore", "plan"):
+        check(f"read-only: {ro} presente", ro in ro_names, ro)
     # Sola lettura significa anche NON agire sulla macchina. Questi quattro non sono
     # scritture, quindi prima restavano: ma `open_application` su Linux esegue
     # direttamente il programma indicato, e `open_path` apre un file col suo
     # gestore predefinito. In un'esecuzione non presidiata era un buco.
     for acting in ("open_application", "open_path", "open_url", "clipboard_set"):
-        check(f"read-only general: {acting} assente (agisce sulla macchina)", acting not in gnames, acting)
-    desk = {t.name: t for t in general_agent.build(cfg_for(Path(".")), FakeProvider([])).toolset._tools.values()}
+        check(f"read-only: {acting} assente (agisce sulla macchina)", acting not in ro_names, acting)
+    desk = {t.name: t for t in main_agent.build(cfg_for(Path(".")), FakeProvider([])).toolset._tools.values()}
     for acting in ("open_application", "open_path", "open_url", "clipboard_set"):
-        check(f"alla scrivania {acting} resta disponibile e NON chiede conferma",
+        check(f"fuori dalla sola lettura {acting} resta disponibile e NON chiede conferma",
               acting in desk and desk[acting].acts and not desk[acting].destructive, acting)
 
     # Default (read_only off): i tool distruttivi restano.
     cfg2 = cfg_for(Path("."))
-    cnames2 = names(coding_agent.build(cfg2, FakeProvider([])))
+    cnames2 = names(main_agent.build(cfg2, FakeProvider([])))
     check("read-only off: write_file presente", "write_file" in cnames2)
     check("read-only off: run_command presente", "run_command" in cnames2)
 
@@ -2220,9 +2538,9 @@ def test_automation_helpers():
     events = [{"name": "read_file", "ok": True, "args": {"path": "a.py"}},
               {"name": "write_file", "ok": True, "args": {"path": "b.py"}},
               {"name": "write_file", "ok": False, "args": {"path": "c.py"}}]  # fallito → escluso dai file
-    obj = build_result_json("coding", "task", res, events, cost_usd=0.0012345678)
+    obj = build_result_json("task", res, events, cost_usd=0.0012345678)
     check("json: ok true", obj["ok"] is True)
-    check("json: agente", obj["agent"] == "coding")
+    check("json: nessun agente da nominare (ce n'è uno solo)", "agent" not in obj)
     check("json: risposta", obj["response"] == "ciao")
     check("json: passi", obj["steps"] == 2)
     check("json: costo arrotondato", obj["cost_usd"] == round(0.0012345678, 6))
@@ -2235,7 +2553,7 @@ def test_automation_helpers():
     check("json: serializzabile", True)
     # stopped_reason ≠ done → ok False
     res2 = AgentResult(content="", stopped_reason="budget")
-    check("json: budget → ok false", build_result_json("coding", "t", res2, [], 0.0)["ok"] is False)
+    check("json: budget → ok false", build_result_json("t", res2, [], 0.0)["ok"] is False)
 
 
 def test_parallel_tools():
@@ -2345,23 +2663,23 @@ def test_atomic_writes():
     f = d / "code.py"
 
     # Creazione (file nuovo): scrittura diretta, contenuto corretto.
-    fs.write_file_impl(None, str(f), "v1\n")
+    fs.write_file_impl(d, str(f), "v1\n")
     check("atomic: creazione contenuto", f.read_text() == "v1\n")
 
     # Sovrascrittura di file esistente → atomica; contenuto aggiornato, nessun .tmp residuo.
-    fs.write_file_impl(None, str(f), "v2 molto piu lungo\n")
+    fs.write_file_impl(d, str(f), "v2 molto piu lungo\n")
     check("atomic: sovrascrittura contenuto", f.read_text() == "v2 molto piu lungo\n")
     check("atomic: nessun .tmp dopo sovrascrittura", not list(d.glob(".*.tmp")))
 
     # Edit di file esistente → atomico; nessun .tmp residuo.
-    fs.edit_file_impl(None, str(f), "v2 molto piu lungo", "v3")
+    fs.edit_file_impl(d, str(f), "v2 molto piu lungo", "v3")
     check("atomic: edit contenuto", f.read_text() == "v3\n")
     check("atomic: nessun .tmp dopo edit", not list(d.glob(".*.tmp")))
 
     # Su POSIX i permessi del file esistente vanno preservati dopo un edit atomico.
     if _os.name != "nt":
         _os.chmod(f, 0o640)
-        fs.edit_file_impl(None, str(f), "v3", "v4")
+        fs.edit_file_impl(d, str(f), "v3", "v4")
         check("atomic: permessi preservati dopo edit (POSIX)", (f.stat().st_mode & 0o777) == 0o640,
               oct(f.stat().st_mode & 0o777))
 
@@ -2429,11 +2747,10 @@ def test_session_memory():
     check("store: load di sidecar assente → ''", st.load_memory("mai-esistita") == "")
 
     # ── agente: tool remember, anche in batch parallelo (ctx isolati) ────────
-    from flair.agents import coding as ca
     cfg = cfg_for(Path("."))
     cfg.context_window = 10_000_000
     cfg.stream = False
-    ag = ca.build(cfg, FakeProvider([
+    ag = main_agent.build(cfg, FakeProvider([
         LLMResponse(tool_calls=[tc("remember", note="Fatto A sul progetto"),
                                 tc("remember", note="Fatto B sul progetto"),
                                 tc("remember", note="fatto a SUL progetto")],   # dup di A
@@ -2448,15 +2765,12 @@ def test_session_memory():
 
     cfg_ro = cfg_for(Path("."))
     cfg_ro.read_only = True
-    names_ro = {sc["function"]["name"] for sc in ca.build(cfg_ro, FakeProvider([]), conversation=Conversation()).toolset.schemas()}
+    names_ro = {sc["function"]["name"] for sc in main_agent.build(cfg_ro, FakeProvider([]), conversation=Conversation()).toolset.schemas()}
     check("memoria: remember disponibile in read-only", "remember" in names_ro, str(sorted(names_ro)))
     cfg_off = cfg_for(Path("."))
     cfg_off.memory_enabled = False
-    names_off = {sc["function"]["name"] for sc in ca.build(cfg_off, FakeProvider([]), conversation=Conversation()).toolset.schemas()}
-    check("memoria: flag off → tool assente (zero schema)", "remember" not in names_off)
-    from flair.agents import general as ga
-    names_gen = {sc["function"]["name"] for sc in ga.build(cfg, FakeProvider([]), conversation=Conversation()).toolset.schemas()}
-    check("memoria: remember anche nell'agente generico", "remember" in names_gen)
+    names_off = {sc["function"]["name"] for sc in main_agent.build(cfg_off, FakeProvider([]), conversation=Conversation()).toolset.schemas()}
+    check("memoria: flag off → tool assenti (zero schema)", not {"remember", "forget"} & names_off)
     from flair.tools.memory import remember as rem_tool
     out = rem_tool.func(ToolContext(cfg=cfg), note="qualcosa")
     check("memoria: ctx senza memoria → errore pulito", out.startswith("❌"), out)
@@ -2467,29 +2781,29 @@ def test_session_memory():
     cfg2.session_dir = d
     cli = CLI(cfg2)
     cli.console = Console(file=_io.StringIO())
-    base_len = len(cli.agents["coding"].system_prompt)
+    base_len = len(cli.agent.system_prompt)
     cli.memory.add("Il comando di build è `make all`")
     check("cli: remember NON riscrive il prompt in corso (cache preservata)",
-          len(cli.agents["coding"].system_prompt) == base_len)
+          len(cli.agent.system_prompt) == base_len)
     cli.session_name = "memtest"
     cli._save_session()
     check("cli: /save scrive il sidecar", (d / "memtest.memory.md").exists())
     cli2 = CLI(cfg2)
     cli2.console = Console(file=_io.StringIO())
     check("cli: sessione nuova → memoria vuota, prompt base", cli2.memory.notes == []
-          and "## Session memory" not in cli2.agents["coding"].system_prompt)
+          and "## Session memory" not in cli2.agent.system_prompt)
     check("cli: /load ripristina la memoria", cli2._load_session("memtest") and
           cli2.memory.notes == ["Il comando di build è `make all`"])
-    check("cli: dopo /load il prompt contiene il blocco (entrambi gli agenti)",
-          all("make all" in ag.system_prompt for ag in cli2.agents.values()))
+    check("cli: dopo /load il prompt contiene il blocco",
+          "make all" in cli2.agent.system_prompt)
     cli2.convo.reset()   # è ciò che fa /reset: la memoria resta
     check("cli: /reset conserva la memoria", cli2.memory.notes != [] and
-          "make all" in cli2.agents["coding"].system_prompt)
+          "make all" in cli2.agent.system_prompt)
     cli2.memory.clear()
-    cli2._refresh_memory_prompts()
+    cli2._refresh_memory_prompt()
     cli2._save_session()
     check("cli: clear → blocco rimosso dal prompt e sidecar cancellato",
-          "make all" not in cli2.agents["coding"].system_prompt
+          "make all" not in cli2.agent.system_prompt
           and not (d / "memtest.memory.md").exists())
 
 
@@ -2565,7 +2879,7 @@ def test_honest_reads_and_inventory():
     d = Path(_tf.mkdtemp(prefix="flair_hr_")).resolve()
     big = d / "big.py"
     big.write_text("\n".join(f"riga_{i} = {i}" for i in range(1, 2001)))
-    out = fs.read_file_impl(None, str(big), offset=1, limit=None, max_chars=2000)
+    out = fs.read_file_impl(d, str(big), offset=1, limit=None, max_chars=2000)
     import re as _re
     m = _re.search(r"\(lines (\d+)-(\d+) of (\d+)\)", out)
     lo, hi, tot = int(m.group(1)), int(m.group(2)), int(m.group(3))
@@ -2575,19 +2889,19 @@ def test_honest_reads_and_inventory():
     check("read onesto: hint di continuazione presente e corretto",
           f"continue with read_file(path, offset={hi + 1})" in out, out[-90:])
     check("read onesto: budget rispettato", len(out) <= 2000, str(len(out)))
-    out2 = fs.read_file_impl(None, str(big), offset=hi + 1, limit=None, max_chars=2000)
+    out2 = fs.read_file_impl(d, str(big), offset=hi + 1, limit=None, max_chars=2000)
     check("read onesto: la continuazione riparte dal punto giusto", f"(lines {hi + 1}-" in out2, out2[:60])
     # file piccolo: comportamento invariato, nessun hint
     small = d / "s.py"
     small.write_text("a = 1\nb = 2\n")
-    outs = fs.read_file_impl(None, str(small), offset=1, limit=None, max_chars=12000)
+    outs = fs.read_file_impl(d, str(small), offset=1, limit=None, max_chars=12000)
     check("read onesto: file piccolo integro senza hint", "(lines 1-2 of 2)" in outs and " more lines;" not in outs, outs)
     # riga singola enorme: consegna comunque qualcosa, con la rete _trunc
     mono = d / "min.js"
     mono.write_text("x" * 9000)
-    outm = fs.read_file_impl(None, str(mono), offset=1, limit=None, max_chars=1000)
+    outm = fs.read_file_impl(d, str(mono), offset=1, limit=None, max_chars=1000)
     check("read onesto: riga enorme → rete _trunc, nessun crash",
-          outm.startswith(str(mono)[:0] + fs.display(None, mono)) and "truncated" in outm, outm[:60])
+          outm.startswith(fs.display(d, mono)) and "truncated" in outm, outm[:60])
 
     # ── mechanical inventory dal transcript potato ────────────────────────────
     def rf_call(cid, path):
@@ -2716,7 +3030,7 @@ def test_reasoning_passback():
                     tool_calls=[tc("read_file", path="a.py")], usage=Usage(total_tokens=1)),
         LLMResponse(content="Fatto.", reasoning="ho visto abbastanza", usage=Usage(total_tokens=1)),
     ])
-    agent = coding_agent.build(cfg3, fake)
+    agent = main_agent.build(cfg3, fake)
     out = agent.run("leggi a.py")
     check("passback e2e: run completata", out.content == "Fatto.")
     tool_turns = [m for m in agent.convo.messages
@@ -2767,21 +3081,21 @@ def test_reasoning_regimes():
 
     cfg1 = cfg_for(root)
     fake1 = FakeProvider(script())
-    coding_agent.build(cfg1, fake1).run("task", think=True)
+    main_agent.build(cfg1, fake1).run("task", think=True)
     thinks = [c["think"] for c in fake1.calls]
     check("regimi: first → think solo allo step 0", thinks == [True, False, False], thinks)
 
     cfg2 = cfg_for(root)
     cfg2.think_steps = "all"
     fake2 = FakeProvider(script())
-    coding_agent.build(cfg2, fake2).run("task", think=True)
+    main_agent.build(cfg2, fake2).run("task", think=True)
     thinks = [c["think"] for c in fake2.calls]
     check("regimi: all → think su ogni step del turno", thinks == [True, True, True], thinks)
 
     cfg3 = cfg_for(root)
     cfg3.think_steps = "all"
     fake3 = FakeProvider(script())
-    coding_agent.build(cfg3, fake3).run("task", think=False)
+    main_agent.build(cfg3, fake3).run("task", think=False)
     thinks = [c["think"] for c in fake3.calls]
     check("regimi: all senza --think non forza nulla", thinks == [False, False, False], thinks)
 
@@ -2903,12 +3217,20 @@ def test_english_surface():
                      r"riassunto|risultato|passi|occorrenze|contenuto completo|comando da)\b", _re.I)
     root = Path(_tf.mkdtemp(prefix="flair_en_")).resolve()
     cfg = cfg_for(root)
-    for build in (coding_agent.build, general_agent.build):
-        agent = build(cfg, FakeProvider([]))
-        blob = _json.dumps(agent.toolset.schemas(), ensure_ascii=False)
-        bad = rx.findall(blob)
-        check(f"superficie inglese: schemi {build.__module__}", not bad, bad[:5])
-    for name in ("coding", "general", "explorer"):
+    # Gli schemi di OGNI tool del pacchetto, anche di quelli che su questa macchina
+    # non entrano nell'agente (run_powershell dove PowerShell manca).
+    from flair.core.tool import Tool as _Tool
+    from flair.tools import coding as _coding_tools
+    from flair.tools import system as _system_tools
+    extra = [t for mod in (_coding_tools, _system_tools) for t in vars(mod).values() if isinstance(t, _Tool)]
+    agent = main_agent.build(cfg, FakeProvider([]))
+    blob = _json.dumps(agent.toolset.schemas() + [t.schema() for t in extra], ensure_ascii=False)
+    bad = rx.findall(blob)
+    check("superficie inglese: schemi dei tool", not bad, bad[:5])
+    prompt_files = sorted(p.stem for p in (Path(main_agent.__file__).parent.parent / "prompts").glob("*.md"))
+    check("superficie inglese: i prompt sono quelli attesi",
+          prompt_files == ["desktop", "explorer", "main", "powershell"], str(prompt_files))
+    for name in prompt_files:
         bad = rx.findall(load_prompt(name))
         check(f"superficie inglese: prompt {name}", not bad, bad[:5])
 
@@ -2985,8 +3307,8 @@ def test_english_surface():
     # scandisce l'AST di ogni modulo di tool (più i prompt) e cerca lessico italiano
     # SOLO nelle stringhe che possono finire nel contesto del modello, cioè quelle di
     # un `return` o di un `ToolError(...)`. Le stringhe di INPUT non sono toccate:
-    # i sinonimi tollerati in plan.py, as_bool in fs.py e le regex del router restano
-    # legittimamente in italiano.
+    # i sinonimi tollerati in plan.py e as_bool in fs.py restano legittimamente in
+    # italiano.
     import ast as _ast
 
     italian = _re.compile(
@@ -3092,7 +3414,7 @@ def test_reasoning_stream_feedback():
                     tool_calls=[tc("read_file", path="a.py")], usage=Usage(total_tokens=1)),
         LLMResponse(content="Fatto.", reasoning="chiusura", usage=Usage(total_tokens=1)),
     ])
-    agent = coding_agent.build(
+    agent = main_agent.build(
         cfg, fake,
         on_reasoning_delta=lambda p: events.append(("d", p)),
         on_reasoning=lambda t: events.append(("r", t)),
@@ -3148,7 +3470,7 @@ def test_reasoning_stream_feedback():
     fake2 = FakeProvider([
         LLMResponse(content="Fatto.", reasoning="pensiero", usage=Usage(total_tokens=1)),
     ])
-    coding_agent.build(
+    main_agent.build(
         cfg2, fake2,
         on_reasoning_delta=lambda p: events.append(("d", p)),
         on_reasoning=lambda t: events.append(("r", t)),
@@ -3183,10 +3505,10 @@ def test_remember_command():
     check("/remember: in sessione non salvata dice che la nota vale fino all'uscita",
           "lasts until you exit" in flat and "/save" in flat, flat)
     check("/remember: prompt intatto a metà sessione (prefisso in cache preservato)",
-          "build with make -j4" not in cli.agents["coding"].system_prompt)
-    cli._refresh_memory_prompts()   # simula il confine di sessione
+          "build with make -j4" not in cli.agent.system_prompt)
+    cli._refresh_memory_prompt()   # simula il confine di sessione
     check("/remember: al confine la nota entra nel prompt",
-          "build with make -j4" in cli.agents["coding"].system_prompt)
+          "build with make -j4" in cli.agent.system_prompt)
     out = run("build with make -j4")
     check("/remember: dedup ereditato dalle guardie", "already in memory" in out, out)
     out = run("api key = sk-abcdef1234567890abcdef")
@@ -3225,7 +3547,7 @@ def test_think_session_default():
 
     # _safe_run_task inoltra `think` a run_task (il ponte del default di sessione).
     seen: dict = {}
-    cli.run_task = lambda task, agent_key=None, think=False: seen.update(think=think)  # type: ignore[method-assign]
+    cli.run_task = lambda task, think=False: seen.update(think=think)  # type: ignore[method-assign]
     cli._safe_run_task("x", think=True)
     check("--think REPL: think inoltrato al turno", seen.get("think") is True, seen)
 
@@ -3236,23 +3558,19 @@ def test_think_session_default():
     cli2.console = _Console(file=_io.StringIO())
     cli2.default_think = True
     seen2: list[tuple] = []
-    cli2._safe_run_task = lambda task, agent_key=None, think=False: seen2.append((task, agent_key, think))  # type: ignore[method-assign]
-    for line, expected in (("un task nudo", (None, True)),
-                           ("/code sistema il bug", ("coding", True)),
-                           ("/do apri il browser", ("general", True)),
-                           ("/think ragiona", (None, True))):
+    cli2._safe_run_task = lambda task, think=False: seen2.append((task, think))  # type: ignore[method-assign]
+    for line in ("un task nudo", "/think ragiona"):
         seen2.clear()
         cli2._dispatch(line)
-        agent_key, think = expected
         check(f"--think REPL: '{line.split()[0]}' eredita/forza il think",
-              seen2 and seen2[0][1] == agent_key and seen2[0][2] is think, str(seen2))
+              seen2 and seen2[0][1] is True, str(seen2))
     cli2.default_think = False
     seen2.clear()
-    cli2._dispatch("/code x")
-    check("--think REPL: default spento → /code non forza", seen2[0][2] is False, str(seen2))
+    cli2._dispatch("un task nudo")
+    check("--think REPL: default spento → un task nudo non forza", seen2[0][1] is False, str(seen2))
     seen2.clear()
     cli2._dispatch("/think x")
-    check("--think REPL: /think forza anche col default spento", seen2[0][2] is True, str(seen2))
+    check("--think REPL: /think forza anche col default spento", seen2[0][1] is True, str(seen2))
     check("--think REPL: banner dichiara lo stato",
           "think: ON every turn" in _inspect.getsource(CLI.repl))
 
@@ -3642,21 +3960,19 @@ def test_provider_switch_ctx():
     cli = CLI(cfg)
     cli.console = Console(file=_io.StringIO())
     old = cli.provider
-    check("switch ctx: in partenza ctx.provider = provider iniziale",
-          all(a.ctx.provider is old for a in cli.agents.values()))
+    check("switch ctx: in partenza ctx.provider = provider iniziale", cli.agent.ctx.provider is old)
 
     check("switch ctx: switch riuscito", cli._switch_provider("openai") is True)
     check("switch ctx: nuovo provider creato", isinstance(cli.provider, OpenAIProvider) and cli.provider is not old)
-    for k, a in cli.agents.items():
-        check(f"switch ctx: agent '{k}' → provider riallineato", a.provider is cli.provider)
-        check(f"switch ctx: agent '{k}' → ctx.provider riallineato (explore sul provider NUOVO)",
-              a.ctx.provider is cli.provider)
+    check("switch ctx: provider dell'agente riallineato", cli.agent.provider is cli.provider)
+    check("switch ctx: ctx.provider riallineato (explore sul provider NUOVO)",
+          cli.agent.ctx.provider is cli.provider)
 
     current = cli.provider
     check("switch ctx: target sconosciuto rifiutato", cli._switch_provider("boh") is False)
     check("switch ctx: sul rifiuto nulla cambia",
           cli.provider is current and cli.cfg.provider == "openai"
-          and all(a.ctx.provider is current for a in cli.agents.values()))
+          and cli.agent.ctx.provider is current)
 
 
 def test_cli_parser_local():
@@ -3925,7 +4241,7 @@ def test_cache_friendly_summary():
     cfg.context_window = 1000       # soglia = 750
     cfg.compact_keep_recent = 1
     prov = ToolsSpy([LLMResponse(content="SINTESI", usage=Usage(prompt_tokens=8, cache_hit_tokens=7, total_tokens=8))])
-    agent = general_agent.build(cfg, prov)
+    agent = main_agent.build(cfg, prov)
     agent.convo.messages = history()
     agent.convo.last_prompt_tokens = 900   # sopra soglia
     agent._maybe_compact()
@@ -3952,7 +4268,7 @@ def test_cache_friendly_summary():
         LLMResponse(tool_calls=[tc("read_file", path="x.py")]),          # anomala
         LLMResponse(content="SINTESI2", usage=Usage(total_tokens=5)),    # legacy
     ])
-    agent2 = general_agent.build(cfg2, prov2)
+    agent2 = main_agent.build(cfg2, prov2)
     agent2.convo.messages = history()
     check("summary cache: fallback compatta comunque", agent2._compact() is True)
     check("summary cache: due chiamate (prefisso + legacy)", len(prov2.seen) == 2, len(prov2.seen))
@@ -3967,7 +4283,7 @@ def test_cache_friendly_summary():
     cfg3 = cfg_for(Path("."))
     cfg3.compact_keep_recent = 1
     prov3 = ToolsSpy([overflow, LLMResponse(content="SINTESI3", usage=Usage(total_tokens=5))])
-    agent3 = general_agent.build(cfg3, prov3)
+    agent3 = main_agent.build(cfg3, prov3)
     agent3.convo.messages = history()
     check("summary cache: overflow del prefisso → compatta col legacy",
           agent3._compact() is True and any("SINTESI3" in (m.get("content") or "") for m in agent3.convo.messages))
@@ -3977,7 +4293,7 @@ def test_cache_friendly_summary():
     cfg4 = cfg_for(Path("."))
     cfg4.compact_keep_recent = 1
     prov4 = ToolsSpy([LLMResponse(content="SINTESI4", usage=Usage(total_tokens=5))])
-    agent4 = general_agent.build(cfg4, prov4)
+    agent4 = main_agent.build(cfg4, prov4)
     agent4.convo.messages = history()
     check("summary cache: aggressive → legacy diretto", agent4._compact(aggressive=True) is True)
     check("summary cache: una chiamata, prompt legacy",
@@ -3986,7 +4302,7 @@ def test_cache_friendly_summary():
     # ── Errori NON di overflow: propagati (compaction fallisce, storia intatta) ─
     cfg5 = cfg_for(Path("."))
     cfg5.compact_keep_recent = 1
-    agent5 = general_agent.build(cfg5, ToolsSpy([RuntimeError("boom")]))
+    agent5 = main_agent.build(cfg5, ToolsSpy([RuntimeError("boom")]))
     agent5.convo.messages = history()
     before = list(agent5.convo.messages)
     check("summary cache: errore non-overflow → compaction fallita, storia invariata",
@@ -4018,7 +4334,7 @@ def test_prune_hysteresis():
     convo = Conversation()
     convo.messages = history()
     convo.last_prompt_tokens = 3500
-    agent = coding_agent.build(cfg, prov, conversation=convo, on_prune=pruned_counts.append)
+    agent = main_agent.build(cfg, prov, conversation=convo, on_prune=pruned_counts.append)
     agent._maybe_compact()
     check("isteresi: potatura avvenuta", pruned_counts == [1], str(pruned_counts))
     check("isteresi: a ridosso della soglia si compatta comunque", len(prov.seen) == 1, len(prov.seen))
@@ -4034,7 +4350,7 @@ def test_prune_hysteresis():
     convo0 = Conversation()
     convo0.messages = history()
     convo0.last_prompt_tokens = 3500
-    agent0 = coding_agent.build(cfg0, prov0, conversation=convo0)
+    agent0 = main_agent.build(cfg0, prov0, conversation=convo0)
     agent0._maybe_compact()
     check("isteresi: ratio 0 → uscita prune-only (retrocompat)", len(prov0.seen) == 0, len(prov0.seen))
     check("isteresi: ratio 0 → stub presente", any(m.get("content") == prune.STUB for m in convo0.messages))
@@ -4058,7 +4374,7 @@ def test_cache_breaks_counter():
     prov = FakeProvider([LLMResponse(content="S1"), LLMResponse(content="S2")])
     convo = Conversation()
     convo.messages = history()
-    agent = coding_agent.build(cfg, prov, conversation=convo)
+    agent = main_agent.build(cfg, prov, conversation=convo)
 
     # Nulla ancora inviato: compattare non rompe alcun prefisso in cache.
     check("breaks: parte da 0", convo.cache_breaks == 0)
@@ -4250,8 +4566,6 @@ def test_vision():
     from flair.core.tool import ToolError as _TE
     from flair.tools import coding as _ct
     from flair.tools import images as _im
-    from flair.tools import system as _st
-
     # PNG 1x1 valido (rosso), generato una tantum: basta per encoding e mime.
     png = _b64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842"
@@ -4337,20 +4651,29 @@ def test_vision():
               out.startswith("❌") and "LOCAL_VISION" in out, out)
         check("vision: gate spento → staging vuota", ctx.pending_images == [])
 
-        # ── Tool ON: staging popolata, conferma testuale, sandbox attiva ──────
+        # ── Tool ON: staging popolata, conferma testuale, lettura anche fuori ─
         cfg.deepseek.vision = True    # slot attivo di cfg_for
         out = _ct.view_image(ctx, path="shot.png")
         check("vision: conferma testuale", out.startswith("✅") and "shot.png" in out, out)
         check("vision: staging popolata", len(ctx.pending_images) == 1
               and ctx.pending_images[0]["part"]["type"] == "image_url"
               and ctx.pending_images[0]["label"] == "shot.png")
+        # Guardare un'immagine è una LETTURA: vale anche fuori dalla cartella di
+        # lavoro (uno screenshot sul Desktop), con il percorso assoluto in etichetta.
+        elsewhere = Path(_tf.mkdtemp(prefix="flair_vis_out_")).resolve()
         try:
-            _ct.view_image(ctx, path="../../fuori.png")
-            check("vision: sandbox del coding attiva (ToolError)", False)
-        except _TE:
-            check("vision: sandbox del coding attiva (ToolError)", True)
-        check("vision: variante general senza sandbox esiste",
-              _st.view_image.name == "view_image" and _st.view_image.stages_media is True)
+            (elsewhere / "fuori.png").write_bytes(png)
+            out = _ct.view_image(ctx, path=str(elsewhere / "fuori.png"))
+            check("vision: un'immagine fuori dalla cartella di lavoro si carica",
+                  out.startswith("✅") and ctx.pending_images[-1]["label"] == str(elsewhere / "fuori.png"), out)
+        finally:
+            shutil.rmtree(elsewhere, ignore_errors=True)
+        try:
+            _ct.view_image(ctx, path="../../non-esiste.png")
+            check("vision: file inesistente → ToolError pulito", False)
+        except _TE as exc:
+            check("vision: file inesistente → ToolError pulito", "Image not found" in str(exc), str(exc))
+        ctx.pending_images.pop()      # lascia in staging solo shot.png, come si aspetta il seguito
 
         # ── Loop end-to-end: tool → flush → il modello VEDE l'immagine ────────
         a_call = tc("view_image", path="shot.png")
@@ -4358,7 +4681,7 @@ def test_vision():
             LLMResponse(tool_calls=[a_call]),
             LLMResponse(content="Vedo un pixel rosso."),
         ])
-        agent = coding_agent.build(cfg, prov)
+        agent = main_agent.build(cfg, prov)
         res = agent.run("guarda shot.png e dimmi cosa vedi")
         check("vision: turno completato", res.stopped_reason == "done" and "rosso" in res.content)
         msgs = agent.convo.messages
@@ -4378,7 +4701,7 @@ def test_vision():
                                  response=httpx.Response(400, request=httpx.Request("POST", "https://x")),
                                  body=None)
         provN = FakeProvider([LLMResponse(tool_calls=[tc("view_image", path="shot.png")]), reject])
-        agentN = coding_agent.build(cfg, provN)
+        agentN = main_agent.build(cfg, provN)
         raisedN = False
         try:
             agentN.run("guarda shot.png")
@@ -4394,7 +4717,7 @@ def test_vision():
         # Errore NON-400 (rete, ecc.): l'allegato resta — non era colpa sua.
         provN2 = FakeProvider([LLMResponse(tool_calls=[tc("view_image", path="shot.png")]),
                                RuntimeError("boom")])
-        agentN2 = coding_agent.build(cfg, provN2)
+        agentN2 = main_agent.build(cfg, provN2)
         try:
             agentN2.run("guarda shot.png")
         except RuntimeError:
@@ -4430,10 +4753,9 @@ def test_vision():
         cli3 = CLI(cfg2)
         cli3.console = Console(file=_io.StringIO())
         cli3.provider = prov3
-        for a in cli3.agents.values():
-            a.provider = prov3
-            a.ctx.provider = prov3
-        cli3.run_task("descrivi", agent_key="general", attachments=[p2])
+        cli3.agent.provider = prov3
+        cli3.agent.ctx.provider = prov3
+        cli3.run_task("descrivi", attachments=[p2])
         sent_user = next(m for m in prov3.seen[0] if m["role"] == "user")
         check("vision: content del turno = multipart [testo, immagine]",
               isinstance(sent_user["content"], list) and sent_user["content"][0]["text"] == "descrivi")
@@ -4561,6 +4883,12 @@ def test_configurer():
         uncatalogued = sorted(read_env - {f.key for f in conf.CATALOG})
         check("configurer: ogni env letta da config.py è nel catalogo",
               uncatalogued == [], ", ".join(uncatalogued))
+        switches = {"FLAIR_CONFINE_WRITES": cfg.confine_writes, "FLAIR_CONFINE_READS": cfg.confine_reads,
+                    "FLAIR_DESKTOP_TOOLS": cfg.desktop_tools}
+        check("configurer: gli interruttori dell'agente unico hanno il default di load_config()",
+              all(conf.CATALOG_BY_KEY[k].kind == "bool" and conf.CATALOG_BY_KEY[k].default == str(v).lower()
+                  for k, v in switches.items()),
+              str({k: conf.CATALOG_BY_KEY[k].default for k in switches}))
         # Ogni opzione sta nella SCHEDA del suo provider. La GUI crea una scheda per
         # ogni nome di sezione: tre opzioni LOCAL_* etichettate «Local inference»
         # invece di «Local» erano finite su una scheda a parte, lontane dalle altre
@@ -4574,6 +4902,38 @@ def test_configurer():
         doubles = [(a, b) for a in sections for b in sections
                    if a != b and b.lower().startswith(a.lower() + " ")]
         check("configurer: nessuna scheda è il doppione di un'altra", doubles == [], str(doubles))
+        # Ogni scheda ha la SUA sezione nel file: è lì che viene inserita una chiave
+        # che il file non ha ancora. Senza, la chiave finisce in fondo, lontana dai
+        # commenti che la spiegano — «Coding» e «Hooks» erano così.
+        example = (Path(__file__).resolve().parent.parent / ".env.example").read_text(encoding="utf-8")
+        titles = [m.group(1) for ln in example.splitlines() if (m := conf.HEADER_RE.match(ln))]
+        homeless = [s for s in sections
+                    if not any(t.lower().startswith(conf.SECTION_HEADERS.get(s, s).lower()) for t in titles)]
+        check("configurer: ogni scheda ha la sua sezione nel file", homeless == [], str(homeless))
+
+        def section_of(text: str, wanted: str) -> str:
+            """Titolo della sezione in cui si trova la riga `wanted`."""
+            current = ""
+            for ln in text.splitlines():
+                if (m := conf.HEADER_RE.match(ln)):
+                    current = m.group(1)
+                if ln == wanted:
+                    return current
+            return "(assente)"
+
+        # Il .env di chi aggiorna non ha ancora le opzioni nuove: salvandole dal
+        # configuratore devono entrare nella loro sezione.
+        added = {"FLAIR_CONFINE_WRITES": ("false", "Filesystem"), "FLAIR_CONFINE_READS": ("true", "Filesystem"),
+                 "FLAIR_DESKTOP_TOOLS": ("false", "Filesystem"),
+                 "FLAIR_HOOK_STOP": ("notify.sh", "Safety"), "FLAIR_POST_EDIT_GLOB": ("*.py", "Post-edit")}
+        older = "\n".join(ln for ln in example.splitlines()
+                          if not ln.lstrip("# ").startswith(tuple(f"{k}=" for k in added))) + "\n"
+        check("configurer: (premessa) il file «vecchio» non ha nessuna delle chiavi",
+              not any(f"{k}=" in older for k in added))
+        updated = conf.render_env(older, {k: value for k, (value, _s) in added.items()})
+        placed = {k: section_of(updated, f"{k}={value}") for k, (value, _s) in added.items()}
+        check("configurer: una chiave che il file non ha entra nella sezione della sua scheda",
+              all(placed[k].startswith(sec) for k, (_v, sec) in added.items()), str(placed))
     finally:
         for k in [k for k in _os.environ
                   if k.startswith(("FLAIR_", "DEEPSEEK_", "OPENAI_", "LOCAL_", "TAVILY_"))]:
@@ -4685,7 +5045,7 @@ def test_tool_choice_none():
     cfg = cfg_for(Path("."))
     cfg.compact_keep_recent = 1
     prov = FakeProvider([LLMResponse(content="SINTESI", usage=Usage(total_tokens=5))])
-    agent = coding_agent.build(cfg, prov)
+    agent = main_agent.build(cfg, prov)
     agent.convo.messages = history()
     check("tool_choice: compaction riuscita", agent._compact() is True)
     call = prov.calls[0]
@@ -4701,7 +5061,7 @@ def test_tool_choice_none():
         LLMResponse(tool_calls=[tc("read_file", path="x.py")]),
         LLMResponse(content="RISPOSTA FINALE"),
     ])
-    agent2 = coding_agent.build(cfg2, prov2)
+    agent2 = main_agent.build(cfg2, prov2)
     res = agent2.run("task", max_steps=1)
     check("tool_choice: max_steps → sintesi finale", res.stopped_reason == "max_steps")
     final = prov2.calls[-1]
@@ -4746,12 +5106,13 @@ def test_session_log_record():
         result = AgentResult("risposta", Usage(prompt_tokens=100, completion_tokens=20,
                                                total_tokens=120, cache_hit_tokens=90,
                                                cache_miss_tokens=10), steps=3, stopped_reason="done")
-        logger.log_turn("coding", "task", result,
+        logger.log_turn("task", result,
                         [{"name": "read_file", "ok": True}], cache_breaks=2,
                         provider="deepseek", model="deepseek-v4-flash", cost_usd=0.00123456)
         rec = _json.loads(logger.path.read_text(encoding="utf-8").strip())
         check("log: campi identificativi del turno",
-              rec["agent"] == "coding" and rec["steps"] == 3 and rec["stopped_reason"] == "done")
+              rec["task"] == "task" and rec["steps"] == 3 and rec["stopped_reason"] == "done"
+              and "agent" not in rec)
         check("log: provider e modello del turno", rec["provider"] == "deepseek"
               and rec["model"] == "deepseek-v4-flash")
         check("log: costo registrato e arrotondato", rec["cost_usd"] == 0.001235, rec["cost_usd"])
@@ -4760,7 +5121,7 @@ def test_session_log_record():
         check("log: tool del turno", rec["tools"][0]["name"] == "read_file")
 
         # Retrocompatibilità: i campi nuovi sono opzionali (chiamata vecchio stile).
-        logger.log_turn("general", "t2", result, [])
+        logger.log_turn("t2", result, [])
         rec2 = _json.loads(logger.path.read_text(encoding="utf-8").strip().splitlines()[-1])
         check("log: campi nuovi opzionali → None, nessun crash",
               rec2["provider"] is None and rec2["model"] is None and rec2["cost_usd"] is None)
@@ -4813,7 +5174,7 @@ def test_context_calibration():
     # Prima chiamata: nessun prefisso di riferimento → niente da imparare.
     cfg = cfg_for(Path("."))
     convo = Conversation()
-    agent = coding_agent.build(cfg, FakeProvider([resp(1000)]), conversation=convo)
+    agent = main_agent.build(cfg, FakeProvider([resp(1000)]), conversation=convo)
     agent.run("primo task")
     check("calibrazione: parte da 1.0 (nessuna correzione)", convo.token_ratio == 1.0)
     check("calibrazione: contesto esatto dopo la prima risposta",
@@ -4859,7 +5220,7 @@ def test_context_calibration():
     # Dopo una compaction i contatori sono azzerati: non si impara da un confronto
     # privo di riferimento (sarebbe un rapporto inventato).
     convo2 = Conversation()
-    agent2 = coding_agent.build(cfg_for(Path(".")), FakeProvider([resp(500)]), conversation=convo2)
+    agent2 = main_agent.build(cfg_for(Path(".")), FakeProvider([resp(500)]), conversation=convo2)
     convo2.token_ratio = 1.4
     agent2._learn_token_ratio(0, 0, 5000)
     check("calibrazione: nessun apprendimento senza prefisso di riferimento",
@@ -5049,7 +5410,7 @@ def test_repl_dispatch():
         cli = CLI(cfg_for(root))
         cli.console = _Console(file=_io.StringIO(), width=200)
         tasks: list[tuple] = []
-        cli._safe_run_task = lambda task, agent_key=None, think=False: tasks.append((task, agent_key))  # type: ignore[method-assign]
+        cli._safe_run_task = lambda task, think=False: tasks.append((task, think))  # type: ignore[method-assign]
 
         def out() -> str:
             text = cli.console.file.getvalue()
@@ -5061,7 +5422,7 @@ def test_repl_dispatch():
         tasks.clear()
         out()
         cli._dispatch("/documenta il codice")
-        check("dispatch: '/documenta' NON finisce all'handler di /do",
+        check("dispatch: '/documenta' non finisce all'handler di un comando più corto",
               tasks == [] and "unknown command: /documenta" in out(), str(tasks))
         tasks.clear()
         out()
@@ -5085,21 +5446,27 @@ def test_repl_dispatch():
         # ── Le vie normali continuano a funzionare ───────────────────────────
         tasks.clear()
         out()
-        cli._dispatch("/code sistema il bug")
-        check("dispatch: /code instrada al coding con il task intero",
-              tasks == [("sistema il bug", "coding")], str(tasks))
-        tasks.clear()
-        out()
-        cli._dispatch("/do apri il browser")
-        check("dispatch: /do instrada al general", tasks == [("apri il browser", "general")], str(tasks))
+        cli._dispatch("/think sistema il bug")
+        check("dispatch: /think passa il task intero, col modello che ragiona",
+              tasks == [("sistema il bug", True)], str(tasks))
         tasks.clear()
         out()
         cli._dispatch("un task qualunque")
-        check("dispatch: riga senza slash = task", tasks == [("un task qualunque", None)], str(tasks))
+        check("dispatch: riga senza slash = task", tasks == [("un task qualunque", False)], str(tasks))
         tasks.clear()
         out()
-        cli._dispatch("/code")
-        check("dispatch: /code senza task non fa nulla", tasks == [] and out().strip() == "")
+        cli._dispatch("/think")
+        check("dispatch: /think senza task non fa nulla", tasks == [] and out().strip() == "")
+
+        # ── I comandi che sceglievano un agente non esistono più ─────────────
+        # Non devono nemmeno partire come task: «/code sistema il bug» spedito al
+        # modello così com'è sarebbe un turno a pagamento su una riga senza senso.
+        for gone in ("/code sistema il bug", "/do apri il browser", "/agent"):
+            tasks.clear()
+            out()
+            cli._dispatch(gone)
+            check(f"dispatch: '{gone.split()[0]}' non esiste più e non parte come task",
+                  tasks == [] and f"unknown command: {gone.split()[0]}" in out(), str(tasks))
 
         # ── /think-model non viene mangiato da /think (chiavi distinte) ───────
         out()
@@ -5115,9 +5482,9 @@ def test_repl_dispatch():
         # ── Case-insensitive come prima ──────────────────────────────────────
         tasks.clear()
         out()
-        cli._dispatch("/CODE task in maiuscolo")
+        cli._dispatch("/THINK task in maiuscolo")
         check("dispatch: nome del comando case-insensitive",
-              tasks == [("task in maiuscolo", "coding")], str(tasks))
+              tasks == [("task in maiuscolo", True)], str(tasks))
 
         # ── La tabella è l'unica fonte: dispatch e help non possono divergere ─
         for name, display, desc, method in _COMMANDS:
@@ -5211,34 +5578,34 @@ def test_think_price_override():
 
 
 def test_tool_schema_contract():
-    """Contratto sugli schemi dei tool. I sei tool presenti in entrambi gli agenti
-    (read_file, write_file, edit_file, list_directory, run_command, view_image) NON
-    sono duplicati da deduplicare: le descrizioni e i default sono deliberatamente
-    diversi (sandbox del progetto vs macchina intera, timeout 120 vs 60). Ciò che
-    deve restare allineato è la FORMA — nomi e tipi dei parametri, flag distruttivo —
-    perché è lì che il drift accidentale fa danno: un parametro aggiunto da un lato
-    e dimenticato dall'altro produce due tool omonimi con contratti diversi."""
+    """Contratto sugli schemi dei tool.
+
+    UN tool per nome, in tutto il pacchetto. Prima sei tool esistevano due volte —
+    una versione per agente, con lo stesso nome e regole diverse (confinata o no,
+    timeout 120 o 60): passando da un agente all'altro la stessa chiamata cambiava
+    significato. Con un agente solo i doppioni non hanno più ragione di esistere, e
+    questo controllo impedisce che ne rinasca uno."""
     from flair.agents import explorer as explorer_agent
+    from flair.core.tool import Tool as _Tool
     from flair.tools import coding as _ct
+    from flair.tools import memory as _mem
+    from flair.tools import plan as _plan
+    from flair.tools import subagent as _sub
     from flair.tools import system as _st
 
-    shared = ("read_file", "write_file", "edit_file", "list_directory", "run_command", "view_image")
-    for name in shared:
-        a, b = getattr(_ct, name), getattr(_st, name)
-        pa, pb = a.parameters["properties"], b.parameters["properties"]
-        check(f"schemi: {name} ha gli stessi parametri nei due agenti",
-              set(pa) == set(pb), f"{sorted(set(pa) ^ set(pb))}")
-        check(f"schemi: {name} ha gli stessi tipi",
-              {k: v.get("type") for k, v in pa.items()} == {k: v.get("type") for k, v in pb.items()})
-        check(f"schemi: {name} ha gli stessi campi obbligatori",
-              a.parameters.get("required", []) == b.parameters.get("required", []))
-        check(f"schemi: {name} concorda sul flag distruttivo", a.destructive == b.destructive)
-        check(f"schemi: {name} concorda su stages_media", a.stages_media == b.stages_media)
+    defined = [(mod.__name__.rsplit(".", 1)[-1], t.name)
+               for mod in (_ct, _st, web_tools, _mem, _plan, _sub)
+               for t in vars(mod).values() if isinstance(t, _Tool)]
+    owners: dict[str, list[str]] = {}
+    for module, tool_name in defined:
+        owners.setdefault(tool_name, []).append(module)
+    twice = {n: mods for n, mods in owners.items() if len(mods) > 1}
+    check("schemi: ogni nome di tool è definito UNA volta nel pacchetto", twice == {}, str(twice))
 
-    # Qualità minima dello schema, su TUTTI i tool dei tre agenti: un parametro
-    # senza descrizione è un tool che il modello usa a indovinare.
+    # Qualità minima dello schema, su TUTTI i tool dell'agente e dell'esploratore: un
+    # parametro senza descrizione è un tool che il modello usa a indovinare.
     cfg = cfg_for(Path("."))
-    for label, mod in (("coding", coding_agent), ("general", general_agent), ("explorer", explorer_agent)):
+    for label, mod in (("main", main_agent), ("explorer", explorer_agent)):
         toolset = mod.build(cfg, None).toolset
         names = [t["function"]["name"] for t in toolset.schemas()]
         check(f"schemi: {label} espone nomi univoci", len(names) == len(set(names)), str(names))
@@ -5279,7 +5646,6 @@ def test_background_jobs():
 
     from flair.tools import coding as _ct
     from flair.tools import jobs as _jobs
-    from flair.tools import system as _st
 
     def child(code: str) -> str:
         """Comando che esegue `code` con l'interprete corrente. Le virgolette esterne
@@ -5509,28 +5875,24 @@ def test_background_jobs():
     finally:
         reg.stop_all()
 
-    # ── Contratto dei tool nei due agenti ────────────────────────────────────
-    check("job: run_background è distruttivo (gate di approvazione)",
-          _ct.run_background.destructive and _st.run_background.destructive)
+    # ── Contratto dei tool ───────────────────────────────────────────────────
+    check("job: run_background è distruttivo (gate di approvazione)", _ct.run_background.destructive)
     check("job: la famiglia è marcata background",
-          _ct.run_background.background and _ct.job.background
-          and _st.run_background.background and _st.job.background)
+          _ct.run_background.background and _ct.job.background)
     check("job: il tool di gestione NON è distruttivo (nessun gate sul check)",
-          not _ct.job.destructive and not _st.job.destructive)
-    check("job: coding lo esegue nella radice, general nella directory di processo",
-          "ctx.cfg.root" in __import__("inspect").getsource(_ct.run_background.func)
-          and "cwd=None" in __import__("inspect").getsource(_st.run_background.func))
+          not _ct.job.destructive)
+    check("job: il comando parte nella cartella di lavoro",
+          "ctx.cfg.root" in __import__("inspect").getsource(_ct.run_background.func))
 
     # ── read_only: l'intera famiglia scompare ────────────────────────────────
     ro = cfg_for(Path("."))
     ro.read_only = True
-    for label, mod in (("coding", coding_agent), ("general", general_agent)):
-        names = [t["function"]["name"] for t in mod.build(ro, None).toolset.schemas()]
-        check(f"job: in read_only {label} non espone né avvio né gestione",
-              "run_background" not in names and "job" not in names, str(names))
+    names = [t["function"]["name"] for t in main_agent.build(ro, None).toolset.schemas()]
+    check("job: in read_only l'agente non espone né avvio né gestione",
+          "run_background" not in names and "job" not in names, str(names))
 
     # ── Esenzione dal rilevatore di loop ─────────────────────────────────────
-    agent = coding_agent.build(cfg_for(Path(".")), FakeProvider([]))
+    agent = main_agent.build(cfg_for(Path(".")), FakeProvider([]))
     check("job: il tool di gestione è esente dal rilevatore di loop",
           agent._loop_exempt("job") is True)
     check("job: l'avvio NON è esente (quattro avvii identici sono un loop vero)",
@@ -5542,7 +5904,7 @@ def test_background_jobs():
     calls = [tc("job", action="check", id="j1") for _ in range(5)]
     prov = FakeProvider([*[LLMResponse(tool_calls=[c]) for c in calls], LLMResponse(content="fine")])
     cfg4 = cfg_for(Path("."))
-    agent4 = coding_agent.build(cfg4, prov)
+    agent4 = main_agent.build(cfg4, prov)
     agent4.ctx.jobs = _jobs.BackgroundJobs(max_jobs=1)
     try:
         res4 = agent4.run("controlla il job")
@@ -5757,7 +6119,7 @@ def test_background_jobs():
                                 tc("job", action="check", id="j1", wait_seconds=1)]),
         LLMResponse(content="visto"),
     ])
-    agent5 = coding_agent.build(cfg5, prov5)
+    agent5 = main_agent.build(cfg5, prov5)
     agent5.ctx.jobs = reg5
     try:
         batch = [tc("job", action="check", id="j1"), tc("job", action="list")]
@@ -5791,12 +6153,11 @@ def test_background_jobs():
 def test_readme_in_sync():
     """Il README deve restare allineato al codice, e non per buona volontà: qui si
     verifica meccanicamente che documenti OGNI comando del REPL, OGNI flag della
-    CLI, OGNI tool dei tre agenti e OGNI modulo di tools/. È la guardia che nasce da
+    CLI, OGNI tool e OGNI modulo di tools/. È la guardia che nasce da
     una deriva reale — `/jobs` e `/img` esistevano da giorni senza comparire nella
     tabella dei comandi, e le asserzioni dichiarate erano «~660» quando erano 1300."""
     import re as _re
 
-    from flair.agents import explorer as explorer_agent
     from flair.cli import _COMMANDS, _build_parser
 
     readme = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
@@ -5862,14 +6223,13 @@ def test_readme_in_sync():
             missing_flags.append("/".join(opts))
     check("README: ogni flag della CLI è documentato", missing_flags == [], str(missing_flags))
 
-    cfg = cfg_for(Path("."))
-    tool_names: set[str] = set()
-    for mod in (coding_agent, general_agent, explorer_agent):
-        tool_names |= {t["function"]["name"] for t in mod.build(cfg, None).toolset.schemas()}
+    # OGNI tool del pacchetto, compresi quelli che una configurazione o una macchina
+    # possono non avere (gruppo desktop, run_powershell).
+    from flair.tools import all_tool_names
     # `clipboard_get`/`clipboard_set` sono citati insieme come `clipboard_get/set`.
-    missing_tools = [n for n in sorted(tool_names)
+    missing_tools = [n for n in sorted(all_tool_names())
                      if n not in readme and n.replace("clipboard_set", "clipboard_get/set") not in readme]
-    check("README: ogni tool dei tre agenti è citato", missing_tools == [], str(missing_tools))
+    check("README: ogni tool è citato", missing_tools == [], str(missing_tools))
 
     import flair.tools as _ft
     modules = sorted(f.name for f in Path(_ft.__file__).resolve().parent.glob("*.py")
@@ -6065,8 +6425,13 @@ def test_line_input():
     second = terminal_session(hist, [up + b"\n"], 1)
     check("terminale: un processo NUOVO ritrova la cronologia di quello precedente",
           second == ["ATTIVA=True", "LETTO='primo messaggio'"], str(second))
+    # Il file ha due formati. GNU readline scrive le voci così come sono; libedit
+    # (macOS, e i Python compilati con quello al posto di readline) antepone una
+    # riga d'intestazione e scrive gli spazi come \040. Conta il contenuto: una voce.
+    raw_history = hist.read_text(encoding="utf-8")
+    entries = [ln.replace("\\040", " ") for ln in raw_history.splitlines() if ln != "_HiStOrY_V2_"]
     check("terminale: niente doppioni consecutivi né blocchi nel file di cronologia",
-          hist.read_text(encoding="utf-8").splitlines() == ["primo messaggio"], hist.read_text(encoding="utf-8"))
+          entries == ["primo messaggio"], raw_history)
     # Lo stesso su un terminale che NON sa rappresentare il prompt (locale ASCII):
     # prima il `▶` passato a input() faceva cadere il REPL al primo messaggio.
     plain = terminal_session(Path(_tf.mkdtemp(prefix="flair_hist_")) / "history",
@@ -6109,7 +6474,7 @@ def test_gate_hooks_and_events():
             cfg = cfg_for(root)
             for k, v in cfg_overrides.items():
                 setattr(cfg, k, v)
-            agent = coding_agent.build(cfg, FakeProvider(script))
+            agent = main_agent.build(cfg, FakeProvider(script))
             agent.run("lavora")
             return agent
 
@@ -6199,31 +6564,29 @@ def test_gate_hooks_and_events():
         cfg.hook_stop = hook
         cli = CLI(cfg)
         prov = FakeProvider([LLMResponse(tool_calls=[tc("read_file", path="a.py")]), LLMResponse(content="ecco fatto")])
-        for a in cli.agents.values():
-            a.provider = prov
+        cli.agent.provider = prov
         cli.provider = prov
         cli.output_mode = "json"
         buf = _io.StringIO()
         with _ctx.redirect_stdout(buf):
-            cli.run_once("leggi a.py", agent_key="coding")
+            cli.run_once("leggi a.py")
         stops = [e for e in events() if e["event"] == "stop"]
         plain = [_json.loads(ln) for ln in buf.getvalue().splitlines() if ln.strip()]
         check("hook: a fine turno arriva l'esito, con gli stessi passi dell'uscita JSON e la risposta",
               len(stops) == 1 and stops[0]["stopped_reason"] == "done" and stops[0]["steps"] == plain[0]["steps"]
-              and stops[0]["response"] == "ecco fatto" and stops[0]["agent"] == "coding", str(stops))
+              and stops[0]["response"] == "ecco fatto" and "agent" not in stops[0], str(stops))
         check("eventi: senza --events l'uscita JSON resta UN solo oggetto, senza «type»",
               len(plain) == 1 and "type" not in plain[0] and plain[0]["ok"] is True, str(plain)[:120])
 
         # ── 3. --events ──────────────────────────────────────────────────────
         cli2 = CLI(cfg_for(root))
         prov2 = FakeProvider([LLMResponse(tool_calls=[tc("read_file", path="a.py")]), LLMResponse(content="ecco fatto")])
-        for a in cli2.agents.values():
-            a.provider = prov2
+        cli2.agent.provider = prov2
         cli2.provider = prov2
         cli2.output_mode, cli2.emit_events = "json", True
         buf2 = _io.StringIO()
         with _ctx.redirect_stdout(buf2):
-            code = cli2.run_once("leggi a.py", agent_key="coding")
+            code = cli2.run_once("leggi a.py")
         lines = [_json.loads(ln) for ln in buf2.getvalue().splitlines() if ln.strip()]
         check("eventi: una riga per l'avvio del tool, una per l'esito, poi il risultato",
               [ln["type"] for ln in lines] == ["tool_start", "tool_result", "result"], str([ln.get("type") for ln in lines]))
@@ -6304,6 +6667,54 @@ def test_permission_rules():
     check("regole: senza regole nessun verdetto, e l'oggetto è «vuoto»",
           Permissions().decide("run_command", {"command": "x"}) is None and not Permissions() and bool(perms))
 
+    # ── Lo stesso file, scritto in un altro modo, resta lo stesso file ────────
+    # Il difetto: NEGA `edit_file(docs/private/*)` non valeva per il percorso ASSOLUTO
+    # dello stesso file — la forma che il modello usa quando l'utente glielo indica
+    # per esteso, e che ora i tool dichiarano di accettare.
+    proj = Path(_tf.mkdtemp(prefix="flair_rule_")).resolve()
+    elsewhere = Path(_tf.mkdtemp(prefix="flair_rule_out_")).resolve()
+    (proj / "docs" / "private").mkdir(parents=True)
+    outside_deny = Permissions(deny=parse_rules(f"read_file({elsewhere.as_posix()}/*)"))
+
+    def on_disk(tool_name: str, path: str, rules: Permissions = perms) -> str | None:
+        return rules.decide(tool_name, {"path": path}, proj)
+
+    check("regole: un percorso assoluto dentro la cartella di lavoro vale come quello relativo",
+          on_disk("edit_file", str(proj / "docs" / "private" / "x.md")) == "deny"
+          and on_disk("edit_file", str(proj / "docs" / "guide.md")) == "allow")
+    check("regole: senza cartella di lavoro il confronto resta sul testo scritto",
+          perms.decide("edit_file", {"path": str(proj / "docs" / "private" / "x.md")}) is None)
+    check("regole: un file fuori si nomina col percorso assoluto, anche se ci si arriva con `..`",
+          on_disk("read_file", f"../{elsewhere.name}/a.txt", outside_deny) == "deny"
+          and on_disk("edit_file", f"../{elsewhere.name}/docs/a.md") is None)
+    check("regole: NEGA guarda anche la forma scritta (un modello con `..` continua a negare)",
+          on_disk("read_file", "../altrove/x", Permissions(deny=parse_rules("read_file(../*)"))) == "deny")
+    home = {k: _os.environ.get(k) for k in ("HOME", "USERPROFILE")}
+    _os.environ["HOME"] = _os.environ["USERPROFILE"] = str(proj)
+    try:
+        tilde = on_disk("edit_file", "~/docs/private/x.md")
+    finally:
+        for k, v in home.items():
+            if v is None:
+                _os.environ.pop(k, None)
+            else:
+                _os.environ[k] = v
+    check("regole: `~` viene espanso prima del confronto", tilde == "deny", str(tilde))
+    try:
+        (proj / "docs" / "uscita").symlink_to(elsewhere, target_is_directory=True)
+        linked = True
+    except (OSError, NotImplementedError):
+        linked = False                  # Windows senza il privilegio di creare link simbolici
+    if linked:
+        check("regole: PERMETTI non segue un link che porta fuori dalla cartella permessa",
+              on_disk("edit_file", "docs/uscita/x.md") is None, str(on_disk("edit_file", "docs/uscita/x.md")))
+        check("regole: NEGA segue il link fino al file vero",
+              on_disk("read_file", "docs/uscita/x.md", outside_deny) == "deny")
+    check("regole: un percorso impossibile non fa cadere il controllo",
+          on_disk("edit_file", "~utente_che_non_esiste_xyz/x") is None and on_disk("edit_file", "a\x00b") is None)
+    shutil.rmtree(proj, ignore_errors=True)
+    shutil.rmtree(elsewhere, ignore_errors=True)
+
     known = all_tool_names()
     check("regole: il registro conosce i tool di ogni modulo",
           {"run_command", "edit_file", "web_fetch", "explore", "plan", "remember", "job",
@@ -6323,7 +6734,7 @@ def test_permission_rules():
             cfg.auto_approve, cfg.unattended = auto, unattended
             cfg.permissions = Permissions(allow=parse_rules(allow), deny=parse_rules(deny))
             asked: list[str] = []
-            agent = coding_agent.build(
+            agent = main_agent.build(
                 cfg, FakeProvider(script),
                 approve=(lambda n, a, asked=asked: (asked.append(n), True)[1]) if with_human else None)
             return agent, agent.run("lavora"), asked
@@ -6344,6 +6755,20 @@ def test_permission_rules():
                               deny="read_file")
         check("permessi: NEGA vale anche per i tool di sola lettura",
               "permission rule denies" in tool_outputs(agent)[0] and "x = 1" not in tool_outputs(agent)[0])
+
+        # Le stesse regole, quando il modello scrive il percorso in forma assoluta.
+        (root / "segreti").mkdir()
+        (root / "segreti" / "chiave.pem").write_text("SEGRETO\n", encoding="utf-8")
+        agent, _res, _a = run(
+            [LLMResponse(tool_calls=[tc("read_file", path=str(root / "segreti" / "chiave.pem"))]),
+             LLMResponse(content="ok")], deny="read_file(segreti/*)")
+        check("permessi: NEGA ferma il file anche se il percorso è scritto in forma assoluta",
+              tool_outputs(agent)[0] == _DENIED_BY_RULE.format(name="read_file"), tool_outputs(agent)[0][:120])
+        agent, _res, asked = run(
+            [LLMResponse(tool_calls=[tc("write_file", path=str(root / "docs" / "assoluto.md"), content="1")]),
+             LLMResponse(content="ok")], allow="write_file(docs/*)")
+        check("permessi: PERMETTI vale anche se il percorso è scritto in forma assoluta",
+              asked == [] and (root / "docs" / "assoluto.md").exists(), str(asked))
 
         # PERMETTI risparmia la conferma; ciò che non è coperto la chiede ancora.
         agent, _res, asked = run(
@@ -6378,8 +6803,8 @@ def test_permission_rules():
         plain, ruled = cfg_for(root), cfg_for(root)
         ruled.permissions, ruled.unattended = perms, True
         check("permessi: l'elenco dei tool inviato al modello NON cambia (cache intatta)",
-              coding_agent.build(plain, FakeProvider([])).toolset.schemas()
-              == coding_agent.build(ruled, FakeProvider([])).toolset.schemas())
+              main_agent.build(plain, FakeProvider([])).toolset.schemas()
+              == main_agent.build(ruled, FakeProvider([])).toolset.schemas())
 
         # ── Dalla configurazione e dalla riga di comando ─────────────────────
         saved = {k: _os.environ.get(k) for k in ("FLAIR_ALLOW", "FLAIR_DENY", "FLAIR_UNATTENDED")}
@@ -6546,7 +6971,7 @@ def test_reasoning_preserved_for_local():
                 LLMResponse(content="seguito", reasoning="terzo pensiero"),
             ])
             fake.keeps_final_reasoning = keeps_final
-            agent = coding_agent.build(cfg_for(root), fake)
+            agent = main_agent.build(cfg_for(root), fake)
             agent.run("leggi a.py")
             agent.run("e poi?")
             return agent, fake
@@ -6572,7 +6997,7 @@ def test_reasoning_preserved_for_local():
         # Un ragionamento troncato a metà (nessun contenuto) non è una risposta da riproporre.
         cut = FakeProvider([LLMResponse(content="", reasoning="pensiero interrotto", finish_reason="length")])
         cut.keeps_final_reasoning = True
-        agent_cut = coding_agent.build(cfg_for(root), cut)
+        agent_cut = main_agent.build(cfg_for(root), cut)
         agent_cut.run("x")
         check("ragionamento: troncato senza contenuto → non salvato",
               all("reasoning_content" not in m for m in agent_cut.convo.messages))
@@ -6626,9 +7051,8 @@ def test_interrupt_keeps_prefix():
                 return super().complete(messages, **kw)
 
         prov = Interrupting(script)
-        for a in cli.agents.values():
-            a.provider = prov
-            a.on_interrupt = lambda: decision
+        cli.agent.provider = prov
+        cli.agent.on_interrupt = lambda: decision
         cli.provider = prov
         return cli, prov, root
 
@@ -6644,9 +7068,9 @@ def test_interrupt_keeps_prefix():
             # ── Ctrl-C → stop → nuovo messaggio (lo scenario segnalato) ──────
             cli, prov, root = session(list(script), at, ("stop", ""))
             roots.append(root)
-            cli.run_task("analizza il progetto", agent_key="coding")
+            cli.run_task("analizza il progetto")
             interrupted = prov.seen[at]
-            cli.run_task("continua", agent_key="coding")
+            cli.run_task("continua")
             after = prov.seen[at + 1]
             check(f"interruzione {label}: il nuovo prompt contiene TUTTO quello interrotto, "
                   "intestazione compresa",
@@ -6663,7 +7087,7 @@ def test_interrupt_keeps_prefix():
             # ── Ctrl-C → continua con un messaggio ───────────────────────────
             cli, prov, root = session(list(script), at, ("continue", "sii breve"))
             roots.append(root)
-            cli.run_task("analizza il progetto", agent_key="coding")
+            cli.run_task("analizza il progetto")
             interrupted, after = prov.seen[at], prov.seen[at + 1]
             check(f"interruzione {label} + messaggio: il prompt interrotto resta prefisso intero",
                   render(after).startswith(render(interrupted)))
@@ -6676,7 +7100,7 @@ def test_interrupt_keeps_prefix():
             # ── Ctrl-C → continua SENZA messaggio: la richiesta si ripete identica ─
             cli, prov, root = session(list(script), at, ("continue", ""))
             roots.append(root)
-            cli.run_task("analizza il progetto", agent_key="coding")
+            cli.run_task("analizza il progetto")
             check(f"interruzione {label}, continua senza messaggio: richiesta ripetuta IDENTICA",
                   prov.seen[at + 1] == prov.seen[at])
             check(f"interruzione {label}, continua senza messaggio: nessun segnaposto",
@@ -6685,7 +7109,7 @@ def test_interrupt_keeps_prefix():
         # ── Il segnaposto non è una risposta da rileggere con /last ──────────
         cli, prov, root = session([LLMResponse(content="ok")], 0, ("stop", ""))
         roots.append(root)
-        cli.run_task("analizza", agent_key="coding")
+        cli.run_task("analizza")
         cli._dispatch("/last")
         check("interruzione: /last non mostra il segnaposto come risposta",
               "has not replied" in cli.console.file.getvalue())
@@ -6693,7 +7117,7 @@ def test_interrupt_keeps_prefix():
         # ── Ctrl-C durante un TOOL: lì la risposta del modello c'è già ───────
         cfg = cfg_for(roots[0])
         cfg.auto_approve = False
-        agent = coding_agent.build(
+        agent = main_agent.build(
             cfg, FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="b.py", content="1")])]),
             approve=lambda n, a: (_ for _ in ()).throw(KeyboardInterrupt()),
             on_interrupt=lambda: ("stop", ""))
@@ -6708,11 +7132,10 @@ def test_interrupt_keeps_prefix():
 
 
 def test_working_directory_awareness():
-    """Gli agenti sanno IN CHE CARTELLA lavorano. Difetto dal campo: «in questa cartella
-    trovi un manuale» non aveva alcun referente — l'agente generico non riceveva il
-    percorso da nessuna parte, il suo `list_directory` dichiarava solo percorsi
-    assoluti con default la home, e cercava per tutto il computer un file che aveva
-    sotto mano. I percorsi relativi funzionavano già: non glielo diceva nessuno."""
+    """L'agente sa IN CHE CARTELLA lavora. Difetto dal campo: «in questa cartella trovi
+    un manuale» non aveva alcun referente — il prompt non nominava il percorso, il
+    `list_directory` partiva dalla home, e l'agente cercava per tutto il computer un
+    file che aveva sotto mano."""
     import io as _io
     import os as _os
     import tempfile as _tf
@@ -6722,7 +7145,7 @@ def test_working_directory_awareness():
     from flair import prompts as _prompts
     from flair.agents import explorer as _explorer
     from flair.cli import CLI
-    from flair.tools import system as _st
+    from flair.tools import coding as _ct
 
     here = Path(_tf.mkdtemp(prefix="flair_here_")).resolve()
     other = Path(_tf.mkdtemp(prefix="flair_other_")).resolve()
@@ -6732,45 +7155,48 @@ def test_working_directory_awareness():
         cfg = cfg_for(here)
 
         # ── Il system prompt dice dove si trova l'agente ─────────────────────
-        for name, mod in (("coding", coding_agent), ("general", general_agent), ("explorer", _explorer)):
+        for name, mod in (("main", main_agent), ("explorer", _explorer)):
             prompt = mod.build(cfg, None).system_prompt
             check(f"cartella: l'agente {name} conosce la cartella di lavoro",
                   f"Working directory: `{here}`" in prompt, prompt[-200:])
             check(f"cartella: l'agente {name} sa cosa vuol dire «questa cartella»",
                   '"this folder"' in prompt and "look in it first" in prompt)
+            check(f"cartella: l'agente {name} sa di poter leggere ovunque",
+                  "You can read files anywhere on the computer" in prompt)
         check("cartella: il percorso è assoluto anche se la root è relativa",
               str(Path(".").resolve()) in _prompts.location(Path(".")))
 
-        # ── I tool del generico dichiarano i percorsi relativi ───────────────
-        schemas = {t["function"]["name"]: t["function"] for t in general_agent.build(cfg, None).toolset.schemas()}
-        for tool_name in ("list_directory", "read_file"):
+        # ── I tool dichiarano come si scrive un percorso ─────────────────────
+        schemas = {t["function"]["name"]: t["function"] for t in main_agent.build(cfg, None).toolset.schemas()}
+        for tool_name in ("list_directory", "read_file", "open_path"):
             desc = schemas[tool_name]["parameters"]["properties"]["path"]["description"]
-            check(f"cartella: {tool_name} dichiara i percorsi relativi alla cartella di lavoro",
-                  "relative to the working directory" in desc, desc)
+            check(f"cartella: {tool_name} dichiara percorsi relativi, assoluti e ~",
+                  "relative to the working directory, absolute, or ~" in desc, desc)
 
         # ── Lo scenario: il manuale si trova al primo colpo, da «.» ──────────
         cli = CLI(cfg)                       # il CLI entra nella root, come a runtime
         cli.console = _Console(file=_io.StringIO(), width=200)
-        ctx = cli.agents["general"].ctx
-        listed = _st.list_directory(ctx, path=".")
+        ctx = cli.agent.ctx
+        listed = _ct.list_directory(ctx, path=".")
         check("cartella: list_directory(\".\") mostra la cartella di lavoro",
               "manuale.txt" in listed, listed[:120])
+        check("cartella: senza argomenti list_directory parte da lì, non dalla home",
+              "manuale.txt" in _ct.list_directory(ctx))
         check("cartella: read_file con un nome relativo legge da lì",
-              "Capitolo 1" in _st.read_file(ctx, path="manuale.txt"))
+              "Capitolo 1" in _ct.read_file(ctx, path="manuale.txt"))
 
-        # ── /root: il percorso segue la nuova cartella, in ENTRAMBI gli agenti ─
+        # ── /root: il percorso segue la nuova cartella ───────────────────────
         cli._dispatch("/plan on")
         cli._apply_root(other)
-        for key in ("coding", "general"):
-            prompt = cli.agents[key].system_prompt
-            check(f"cartella: dopo /root l'agente {key} vede la cartella NUOVA",
-                  f"Working directory: `{other}`" in prompt and str(here) not in prompt, prompt[-160:])
+        prompt = cli.agent.system_prompt
+        check("cartella: dopo /root l'agente vede la cartella NUOVA",
+              f"Working directory: `{other}`" in prompt and str(here) not in prompt, prompt[-160:])
 
         # ── /root non deve far perdere lo stato di sessione all'agente ricostruito ─
-        # Difetto reale: veniva riattaccata la sola memoria. L'agente coding perdeva
-        # job e checkpoint, e la modalità piano restava accesa nel prompt ma non
-        # valeva più per lui — avrebbe eseguito modifiche credute bloccate.
-        rebuilt = cli.agents["coding"].ctx
+        # Difetto reale: veniva riattaccata la sola memoria. L'agente ricostruito
+        # perdeva job e checkpoint, e la modalità piano restava accesa nel prompt ma
+        # non valeva più per lui — avrebbe eseguito modifiche credute bloccate.
+        rebuilt = cli.agent.ctx
         check("root: l'agente ricostruito conserva la memoria", rebuilt.memory is cli.memory)
         check("root: conserva il registro dei job in background", rebuilt.jobs is cli.jobs)
         check("root: conserva i checkpoint di /rewind", rebuilt.checkpoints is cli.checkpoints)
@@ -6779,10 +7205,9 @@ def test_working_directory_awareness():
         (other / "x.py").write_text("x = 1\n", encoding="utf-8")
         prov = FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="x.py", content="x = 2\n")]),
                              LLMResponse(content="piano")])
-        for a in cli.agents.values():
-            a.provider = prov
+        cli.agent.provider = prov
         cli.provider = prov
-        cli.run_task("modifica x.py", agent_key="coding")
+        cli.run_task("modifica x.py")
         check("root: dopo /root, in modalità piano, NULLA viene scritto",
               (other / "x.py").read_text(encoding="utf-8") == "x = 1\n")
     finally:
@@ -6823,7 +7248,7 @@ def test_plan_mode():
                 LLMResponse(tool_calls=[tc("read_file", path="a.py")]),
                 LLMResponse(content="ecco il piano"),
             ])
-            ag = coding_agent.build(
+            ag = main_agent.build(
                 cfg, prov,
                 approve=lambda n, a, asked=asked: (asked.append(n), True)[1],
                 on_result=lambda n, o, ok, results=results: results.append((n, ok)))
@@ -6847,8 +7272,8 @@ def test_plan_mode():
 
         # ── CACHE: tool e system prompt identici a modalità accesa o spenta ───
         cfg = cfg_for(root)
-        plain = coding_agent.build(cfg, FakeProvider([]))
-        planning = coding_agent.build(cfg, FakeProvider([]))
+        plain = main_agent.build(cfg, FakeProvider([]))
+        planning = main_agent.build(cfg, FakeProvider([]))
         planning.ctx.plan_mode = True
         check("piano: l'elenco dei tool NON cambia (prefisso in cache intatto)",
               plain.toolset.schemas() == planning.toolset.schemas())
@@ -6867,24 +7292,22 @@ def test_plan_mode():
         check("piano: di default è spenta", cli.plan_mode is False and "plan" not in cli._prompt_markup())
         cli._dispatch("/plan")
         check("piano: /plan la accende e lo dice", cli.plan_mode and "plan mode ON" in out())
-        check("piano: vale per ENTRAMBI gli agenti",
-              all(a.ctx.plan_mode for a in cli.agents.values()))
+        check("piano: l'agente la riceve", cli.agent.ctx.plan_mode is True)
         check("piano: il prompt lo ricorda finché è accesa", "plan" in cli._prompt_markup())
         cli._dispatch("/plan on")
         check("piano: accenderla due volte non cambia nulla", "already on" in out() and cli.plan_mode)
 
         prov = FakeProvider([LLMResponse(content="piano"), LLMResponse(content="ok"),
                              LLMResponse(content="fatto")])
-        for a in cli.agents.values():
-            a.provider = prov
+        cli.agent.provider = prov
         cli.provider = prov
-        cli.run_task("come sistemeresti a.py?", agent_key="coding")
+        cli.run_task("come sistemeresti a.py?")
         first = [dict(m) for m in prov.seen[0]]
         first_user = [m for m in first if m["role"] == "user"][-1]["content"]
         check("piano: il modello lo sa dal messaggio, PRIMA di tentare un tool",
               first_user.startswith(_PLAN_ON_NOTE) and first_user.endswith("come sistemeresti a.py?"),
               first_user[:90])
-        cli.run_task("e i test?", agent_key="coding")
+        cli.run_task("e i test?")
         second_user = [m for m in prov.seen[1] if m["role"] == "user"][-1]["content"]
         check("piano: l'annuncio arriva UNA volta", _PLAN_ON_NOTE not in second_user)
         check("piano: la richiesta successiva estende la precedente (cache)",
@@ -6892,8 +7315,8 @@ def test_plan_mode():
 
         cli._dispatch("/plan off")
         check("piano: /plan off la spegne", not cli.plan_mode and "plan mode OFF" in out()
-              and not any(a.ctx.plan_mode for a in cli.agents.values()))
-        cli.run_task("procedi", agent_key="coding")
+              and cli.agent.ctx.plan_mode is False)
+        cli.run_task("procedi")
         third_user = [m for m in prov.seen[2] if m["role"] == "user"][-1]["content"]
         check("piano: lo spegnimento viene annunciato al modello",
               third_user.startswith(_PLAN_OFF_NOTE), third_user[:80])
@@ -6941,9 +7364,8 @@ def test_prefix_watch_slots_and_saved_output():
     from flair.llm.local import LocalProvider
     from flair.tools import coding as _ct
     from flair.tools import shell as _shell
-    from flair.tools import system as _st
 
-    sysm = {"role": "system", "content": "you are the coding agent"}
+    sysm = {"role": "system", "content": "you are the agent"}
     u1 = {"role": "user", "content": "ciao"}
     a1 = {"role": "assistant", "content": "ok"}
     u2 = {"role": "user", "content": "poi?"}
@@ -6955,9 +7377,9 @@ def test_prefix_watch_slots_and_saved_output():
           w.observe("main", "m", [sysm, u1], tools, True) is None)
     check("watch: una richiesta che ESTENDE la precedente non segnala nulla",
           w.observe("main", "m", [sysm, u1, a1, u2], tools, True) is None)
-    why = w.observe("main", "m", [{"role": "system", "content": "you are the GENERAL agent"}, u1, a1, u2],
+    why = w.observe("main", "m", [{"role": "system", "content": "you are the agent, elsewhere"}, u1, a1, u2],
                     tools, True)
-    check("watch: system prompt cambiato (altro agente) → lo dice", why and "system prompt" in why, str(why))
+    check("watch: system prompt cambiato (/root, memoria) → lo dice", why and "system prompt" in why, str(why))
     w = PrefixWatch()
     w.observe("main", "m", [sysm, u1], tools, True)
     why = w.observe("main", "m", [sysm, u1, a1], [*tools, {"type": "function", "function": {"name": "x"}}], True)
@@ -6976,13 +7398,13 @@ def test_prefix_watch_slots_and_saved_output():
     w = PrefixWatch()
     w.observe("main", "m", [sysm, u1], tools, False)
     check("watch: le richieste laterali non vengono giudicate",
-          w.observe("side", "m", [{"role": "system", "content": "router"}], None, False) is None)
+          w.observe("side", "m", [{"role": "system", "content": "a side prompt"}], None, False) is None)
     why = w.observe("main", "m", [sysm, u1, a1, u2], tools, False)
     check("watch: principale dopo una laterale, slot NON isolati → sfratto segnalato",
           why and "side request" in why and "LOCAL_SLOT_MAIN" in why, str(why))
     w = PrefixWatch()
     w.observe("main", "m", [sysm, u1], tools, True)
-    w.observe("side", "m", [{"role": "system", "content": "router"}], None, True)
+    w.observe("side", "m", [{"role": "system", "content": "a side prompt"}], None, True)
     check("watch: con le corsie isolate la laterale non conta",
           w.observe("main", "m", [sysm, u1, a1, u2], tools, True) is None)
     w = PrefixWatch()
@@ -7035,32 +7457,27 @@ def test_prefix_watch_slots_and_saved_output():
     check("slot: nella richiesta reale compare id_slot della corsia principale",
           (rec.kwargs.get("extra_body") or {}).get("id_slot") == 0, str(rec.kwargs.get("extra_body")))
     with side_requests(local):
-        local.complete([{"role": "system", "content": "router"}, u1])
+        local.complete([{"role": "system", "content": "a side prompt"}, u1])
     check("slot: e quello laterale dentro il blocco",
           (rec.kwargs.get("extra_body") or {}).get("id_slot") == 1, str(rec.kwargs.get("extra_body")))
     local.complete([sysm, u1, a1, u2], tools=tools)
     check("slot: con gli slot distinti nessuno sfratto segnalato", local.prefix_events == [])
 
-    # I TRE punti di chiamata laterali usano davvero la corsia laterale: lo si legge
+    # I DUE punti di chiamata laterali usano davvero la corsia laterale: lo si legge
     # dallo slot che parte nella richiesta reale. (Verificare solo il meccanismo non
-    # basta: tolto il marcatore dal router, nessun test se ne accorgeva.)
-    from flair.core import router as _router
+    # basta: tolto il marcatore da un punto di chiamata, nessun test se ne accorgeva.)
     from flair.tools import subagent as _subagent
 
     def slot_of_last_request() -> object:
         return (rec.kwargs.get("extra_body") or {}).get("id_slot")
 
-    _router.classify("sistema il bug in main.py", local)
-    check("corsie: il router viaggia sulla corsia laterale", slot_of_last_request() == 1,
-          str(rec.kwargs.get("extra_body")))
-    check("corsie: e dopo il router si torna sulla principale", local.lane == "main")
-
     sub_ctx = ToolContext(cfg=cfg, provider=local)
     _subagent.explore(sub_ctx, task="dove sta la funzione main?")
     check("corsie: il sub-agente explore viaggia sulla corsia laterale", slot_of_last_request() == 1,
           str(rec.kwargs.get("extra_body")))
+    check("corsie: e dopo l'esplorazione si torna sulla principale", local.lane == "main")
 
-    summarizer = coding_agent.build(cfg, local)
+    summarizer = main_agent.build(cfg, local)
     summarizer._summarize_rendered([u1, a1])
     check("corsie: il riassunto di ripiego viaggia sulla corsia laterale", slot_of_last_request() == 1,
           str(rec.kwargs.get("extra_body")))
@@ -7094,17 +7511,17 @@ def test_prefix_watch_slots_and_saved_output():
         return prov.prefix_events
 
     step1, step2, step3 = [sysm, u1], [sysm, u1, a1, u2], [sysm, u1, a1, u2, a1, u2]
-    other_agent = [{"role": "system", "content": "you are the GENERAL agent"}, u1, a1, u2, a1, u2]
+    other_prompt = [{"role": "system", "content": "you are the agent, elsewhere"}, u1, a1, u2, a1, u2]
 
-    # Il caso di ieri: la richiesta NON estende la precedente (altro agente), ma il
+    # Il caso dal campo: la richiesta NON estende la precedente (altro prompt), ma il
     # server ha riusato quasi tutto → nessun allarme.
     ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(80_000, 77_600)],
-                  [("main", step1), ("main", step2), ("main", other_agent)])
+                  [("main", step1), ("main", step2), ("main", other_prompt)])
     check("misura: richiesta «diversa» ma cache al 97% → NESSUN allarme", ev == [], str(ev))
 
     # Rielaborazione vera, con una causa dal lato di flair: misura + indizio.
     ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(80_000, 2_000)],
-                  [("main", step1), ("main", step2), ("main", other_agent)])
+                  [("main", step1), ("main", step2), ("main", other_prompt)])
     check("misura: rielaborazione reale → evento con i token rifatti",
           len(ev) == 1 and ev[0]["reprocessed"] == 78_000 and ev[0]["prompt"] == 80_000, str(ev))
     check("misura: e l'indizio su cosa era cambiato", "system prompt" in (ev[0]["reason"] or ""), str(ev))
@@ -7116,7 +7533,7 @@ def test_prefix_watch_slots_and_saved_output():
           len(ev) == 1 and ev[0]["reason"] is None and ev[0]["reprocessed"] == 79_000, str(ev))
 
     # Richiesta laterale nel mezzo su slot singolo: segnalata solo se la misura lo conferma.
-    side_msgs = [{"role": "system", "content": "router"}, u1]
+    side_msgs = [{"role": "system", "content": "a side prompt"}, u1]
     ev = measured([reply(40_000, 0), reply(60_000, 58_000), reply(500, 0), reply(80_000, 1_000)],
                   [("main", step1), ("main", step2), ("side", side_msgs), ("main", step3)])
     check("misura: sfratto da richiesta laterale confermato dai numeri",
@@ -7142,7 +7559,7 @@ def test_prefix_watch_slots_and_saved_output():
     ds._client = _NS(chat=_NS(completions=ds_rec))
     ds.complete([sysm, u1], tools=tools)
     with side_requests(ds):
-        ds.complete([{"role": "system", "content": "router"}, u1])
+        ds.complete([{"role": "system", "content": "a side prompt"}, u1])
     ds.complete([sysm, u1, a1, u2], tools=tools)
     check("slot: le API ospitate non ricevono id_slot e non segnalano sfratti",
           "id_slot" not in str(ds_rec.kwargs) and ds.prefix_events == [], str(ds.prefix_events))
@@ -7163,9 +7580,9 @@ def test_prefix_watch_slots_and_saved_output():
         cli.provider = FakeProvider([])
         cli.provider.prefix_events = [
             {"reprocessed": 78_000, "prompt": 80_000,
-             "reason": "the system prompt changed (another agent, or the memory was refreshed)"},
+             "reason": "the system prompt changed (the working folder or the memory was refreshed)"},
             {"reprocessed": 40_000, "prompt": 82_000,
-             "reason": "the system prompt changed (another agent, or the memory was refreshed)"},
+             "reason": "the system prompt changed (the working folder or the memory was refreshed)"},
             {"reprocessed": 79_000, "prompt": 80_000, "reason": None}]
         cli._print_turn(Usage(), 1, "done")
         shown = out()
@@ -7232,13 +7649,16 @@ def test_prefix_watch_slots_and_saved_output():
         check("output: se non si può salvare resta il comportamento di prima",
               "filter or redirect the output" in fallback and "saved in" not in fallback, fallback[-120:])
 
-        # L'agente generico non ha una radice: cartella temporanea, percorso assoluto.
-        gctx = ToolContext(cfg=cfg_for(root))
-        gctx.cfg.command_max_chars = 600
-        gen = _st.run_command(gctx, command=f"{py} -c \"print('riga\\n' * 400)\"")
-        gpath = Path(gen.split("saved in ", 1)[1].split(": read it", 1)[0])
-        check("output: l'agente generico salva in una cartella temporanea, percorso assoluto",
-              gpath.is_absolute() and gpath.is_file() and gpath.parent.name == "cmd-output", str(gpath))
+        # Anche run_powershell salva nello stesso posto (qui PowerShell è simulato).
+        real_ps = _shell.run_powershell_script
+        _shell.run_powershell_script = lambda script, timeout, cwd=None: _NS(
+            stdout="riga\n" * 400, stderr="", returncode=0)
+        try:
+            ps = _ct.run_powershell(ctx, script="Get-ChildItem")
+        finally:
+            _shell.run_powershell_script = real_ps
+        check("output: anche run_powershell salva l'output completo nella cartella di lavoro",
+              "saved in .flair/cmd-output/cmd-" in ps, ps[-160:])
     finally:
         _os.chdir(cwd)
         shutil.rmtree(root, ignore_errors=True)
@@ -7281,7 +7701,7 @@ def test_compaction_notice_and_last():
                        LLMResponse(tool_calls=[tc("read_file", path="f5.py")], usage=u(4_000)),
                        LLMResponse(content="fatto", usage=u(4_500))]
             prov = FakeProvider(script)
-            ag = coding_agent.build(cfg, prov)
+            ag = main_agent.build(cfg, prov)
             res = ag.run("leggi i file")
             first = next(i for i, req in enumerate(prov.seen)
                          if any("RIASSUNTO" in str(m.get("content")) for m in req))
@@ -7335,9 +7755,8 @@ def test_compaction_notice_and_last():
         # Il finto provider, a copione esaurito, RISPONDE invece di fallire: per
         # dimostrare che /last non chiama il modello si controlla che non abbia
         # ricevuto nessuna richiesta.
-        watchers = [FakeProvider([]) for _ in cli.agents]
-        for ag2, w in zip(cli.agents.values(), watchers, strict=True):
-            ag2.provider = w
+        watcher = FakeProvider([])
+        cli.agent.provider = watcher
         cli._dispatch("/last")
         shown = out()
         check("last: mostra l'ultima risposta", "Seconda risposta, l'ultima." in shown, shown[:200])
@@ -7353,7 +7772,7 @@ def test_compaction_notice_and_last():
         cli._dispatch("/last abc")
         check("last: argomento non valido → uso", "usage: /last" in out())
         check("last: sola lettura — conversazione intatta", cli.convo.messages == before)
-        check("last: nessuna richiesta al modello", all(w.seen == [] for w in watchers))
+        check("last: nessuna richiesta al modello", watcher.seen == [])
 
         # Dopo una compattazione le risposte vecchie sono nel riassunto: lo dice.
         cli.convo.messages[:] = [{"role": "user", "content": "[Summary of the work done so far]\n\nx"},
@@ -7570,27 +7989,26 @@ def test_memory_forget():
 
         def wire(*responses):
             prov = FakeProvider(list(responses))
-            for ag in cli.agents.values():
-                ag.provider = prov
+            cli.agent.provider = prov
             cli.provider = prov
             return prov
 
         # Una nota già NEL PROMPT (confine): quella che il modello vede.
         cli._dispatch("/remember usa la porta 8080")
-        cli._refresh_memory_prompts()
-        prompt_before = cli.agents["coding"].system_prompt
+        cli._refresh_memory_prompt()
+        prompt_before = cli.agent.system_prompt
         check("forget: precondizione, la nota è nel system prompt", "usa la porta 8080" in prompt_before)
 
         prov = wire(LLMResponse(content="uno"), LLMResponse(content="due"))
-        cli.run_task("ciao", agent_key="coding")
+        cli.run_task("ciao")
         first = [dict(x) for x in prov.seen[0]]
 
         # ── /memory forget dall'umano ───────────────────────────────────────
         cli._dispatch("/memory forget 1")
         check("forget umano: la nota esce dalla memoria", cli.memory.notes == [])
         check("forget umano: il system prompt NON si riscrive a metà sessione",
-              cli.agents["coding"].system_prompt == prompt_before)
-        cli.run_task("quale porta uso?", agent_key="coding")
+              cli.agent.system_prompt == prompt_before)
+        cli.run_task("quale porta uso?")
         second = prov.seen[1]
         last_user = [x for x in second if x.get("role") == "user"][-1]["content"]
         check("forget umano: la rimozione ARRIVA al modello nel prossimo messaggio",
@@ -7600,9 +8018,9 @@ def test_memory_forget():
         check("forget umano: consegnata una volta sola", cli._pending_forgets == [])
 
         # Al confine il prompt riflette la memoria reale e non c'è più nulla da disdire.
-        cli._refresh_memory_prompts()
+        cli._refresh_memory_prompt()
         check("forget umano: al confine la nota sparisce dal prompt",
-              "usa la porta 8080" not in cli.agents["coding"].system_prompt)
+              "usa la porta 8080" not in cli.agent.system_prompt)
 
         # ── Nota mai consegnata e poi rimossa: nulla da disdire, nulla da dire ─
         cli._dispatch("/remember nota effimera")
@@ -7634,23 +8052,23 @@ def test_memory_forget():
               "da tenere" in sidecar and "da buttare" not in sidecar, sidecar[:200])
 
         # ── Il tool dell'agente ──────────────────────────────────────────────
-        cli._refresh_memory_prompts()
+        cli._refresh_memory_prompt()
         prov2 = wire(LLMResponse(tool_calls=[tc("forget", note="da tenere")]),
                      LLMResponse(content="rimossa"))
-        cli.run_task("quella nota è obsoleta, toglila", agent_key="coding")
+        cli.run_task("quella nota è obsoleta, toglila")
         results = [x["content"] for x in cli.convo.messages if x.get("role") == "tool"]
         check("forget agente: la nota esce dalla memoria", "da tenere" not in cli.memory.notes)
         check("forget agente: il risultato dice al modello di ignorarla",
               any("Forgotten" in r and "disregard it" in r for r in results), str(results[-1:]))
         check("forget agente: prompt non riscritto a metà sessione",
-              "da tenere" in cli.agents["coding"].system_prompt)
+              "da tenere" in cli.agent.system_prompt)
         later = prov2.seen[1]
         check("forget agente: la richiesta successiva estende la precedente (cache)",
               later[:len(prov2.seen[0])] == prov2.seen[0])
 
         # Una nota rimossa dall'agente mentre era in coda per la consegna non parte.
         cli._dispatch("/remember in coda")
-        _ctx = cli.agents["coding"].ctx
+        _ctx = cli.agent.ctx
         _mt.forget(_ctx, note="in coda")
         check("forget agente: una nota rimossa non viene più consegnata",
               _REMEMBER_PREFIX not in cli._deliver_notes("task"))
@@ -7670,12 +8088,12 @@ def test_memory_forget():
 
         # ── Contratto del tool ───────────────────────────────────────────────
         check("forget: non distruttivo, come remember", not _mt.forget.destructive)
-        names = [t["function"]["name"] for t in cli.agents["general"].toolset.schemas()]
-        check("forget: disponibile anche all'agente generico", "forget" in names)
+        names = [t["function"]["name"] for t in cli.agent.toolset.schemas()]
+        check("forget: è fra i tool dell'agente", "forget" in names)
         no_mem = cfg_for(root)
         no_mem.memory_enabled = False
         check("forget: memoria disattivata → tool assente",
-              "forget" not in [t["function"]["name"] for t in coding_agent.build(no_mem, None).toolset.schemas()])
+              "forget" not in [t["function"]["name"] for t in main_agent.build(no_mem, None).toolset.schemas()])
         check("forget: senza memoria nel contesto → errore pulito",
               _mt.forget(ToolContext(cfg=cfg), note="x").startswith("❌"))
     finally:
@@ -7697,7 +8115,6 @@ def test_quality_of_life():
     from flair.cli import CLI
     from flair.core.agent import _COMPACT_PROMPT  # noqa: F401 — import di controllo
     from flair.tools import coding as _ct
-    from flair.tools import system as _st
 
     root = Path(_tf.mkdtemp(prefix="flair_qol_")).resolve()
     cwd = _os.getcwd()
@@ -7715,10 +8132,9 @@ def test_quality_of_life():
 
         def turn(*calls):
             prov = FakeProvider([LLMResponse(tool_calls=list(calls)), LLMResponse(content="fatto")])
-            for ag in cli.agents.values():
-                ag.provider = prov
+            cli.agent.provider = prov
             cli.provider = prov
-            cli.run_task("modifica", agent_key="coding")
+            cli.run_task("modifica")
 
         # ── Checkpoint: un turno che crea, modifica e tocca due file ─────────
         # Prima un turno senza scritture: senza, il turno riavvolto sarebbe il
@@ -7829,8 +8245,8 @@ def test_quality_of_life():
               "SyntaxError" in spaced, spaced[-160:])
         edited = _ct.edit_file(ctx, path="good.py", old_string="a = 2", new_string="a = (")
         check("post-edit: vale anche per edit_file", "post-edit check failed" in edited)
-        gen = _st.write_file(ctx, path=str(root / "gen.py"), content="def f(:\n")
-        check("post-edit: l'agente generico non esegue controlli", "post-edit" not in gen)
+        multi = _ct.multi_edit(ctx, path="good.py", edits=[{"old_string": "a = (", "new_string": "a = ["}])
+        check("post-edit: vale anche per multi_edit", "post-edit check failed" in multi, multi[-160:])
         ctx.cfg.post_edit_cmd = ""
 
         # ── /context ─────────────────────────────────────────────────────────
@@ -7887,10 +8303,9 @@ def test_quality_of_life():
         # ── Verifica finale: /context concorda col contatore ─────────────────
         # Prima il totale di /context era una stima chars/4 e divergeva anche del
         # 40% dal contatore (misurato): due numeri diversi per la stessa cosa.
-        agent = cli.agents["coding"]
+        agent = cli.agent
         agent.convo.last_prompt_tokens = 25_000
         agent.convo.sent_upto = len(agent.convo.messages)
-        cli.last_agent = "coding"
         cli._dispatch("/context")
         view = out()
         measured = agent.context_fill()[0]
@@ -7918,11 +8333,9 @@ def test_quality_of_life():
 
 def test_audit_fixes():
     """Correzioni dall'audit: interlocuzione al primo passo senza messaggi utente
-    consecutivi, router che smette di sprecare la chiamata sui modelli che
-    ragionano invece di rispondere, soglia di compattazione da UNA sola fonte."""
+    consecutivi, soglia di compattazione da UNA sola fonte."""
     import tempfile as _tf
 
-    from flair.core import router as _router
     from flair.core.agent import _INTERJECT_PREFIX
 
     root = Path(_tf.mkdtemp(prefix="flair_audit_")).resolve()
@@ -7936,7 +8349,7 @@ def test_audit_fixes():
                 return super().complete(messages, **kw)
 
         prov = InterruptFirst([LLMResponse(content="ripreso")])
-        ag = coding_agent.build(cfg_for(root), prov, on_interrupt=lambda: ("continue", "sii breve"))
+        ag = main_agent.build(cfg_for(root), prov, on_interrupt=lambda: ("continue", "sii breve"))
         res = ag.run("spiegami il modulo X")
         roles = [m["role"] for m in ag.convo.messages]
         check("audit: Ctrl-C al primo passo → nessun messaggio utente consecutivo",
@@ -7963,7 +8376,7 @@ def test_audit_fixes():
 
         # Con un allegato la domanda multipart resta com'è: nulla le viene aggiunto.
         prov_mm = InterruptFirst([LLMResponse(content="ok")])
-        ag_mm = coding_agent.build(cfg_for(root), prov_mm, on_interrupt=lambda: ("continue", "guarda in basso"))
+        ag_mm = main_agent.build(cfg_for(root), prov_mm, on_interrupt=lambda: ("continue", "guarda in basso"))
         original_mm = [{"type": "text", "text": "cosa vedi?"},
                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]
         ag_mm.run([dict(part) for part in original_mm])
@@ -7986,44 +8399,11 @@ def test_audit_fixes():
         cfg_g.auto_approve = False
         prov_t = FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="z.py", content="1")]),
                                LLMResponse(content="ok")])
-        ag_t = coding_agent.build(cfg_g, prov_t, approve=gate, on_interrupt=lambda: ("continue", "nota"))
+        ag_t = main_agent.build(cfg_g, prov_t, approve=gate, on_interrupt=lambda: ("continue", "nota"))
         ag_t.run("scrivi")
         roles_t = [m["role"] for m in ag_t.convo.messages]
         check("audit: dopo i risultati di tool la nota è un messaggio nuovo (come prima)",
               roles_t[:4] == ["user", "assistant", "tool", "user"], str(roles_t))
-
-        # ── Router: un modello che ragiona invece di rispondere ──────────────
-        class Reasoner(FakeProvider):
-            def complete(self, messages, **kw):
-                self.calls.append(kw)
-                return LLMResponse(content="", reasoning="hmm, let me think about this…",
-                                   finish_reason="length")
-
-        thinker = Reasoner([])
-        first_pick = _router.classify("sistema questo bug nel file main.py", thinker)
-        check("audit: router — il primo tentativo ricade sull'euristica",
-              first_pick in ("coding", "general"), first_pick)
-        check("audit: router — il provider è riconosciuto come incapace di rispondere",
-              thinker in _router._ROUTER_CANNOT_ANSWER)
-        _router.classify("apri il browser", thinker)
-        _router.classify("leggi il file", thinker)
-        check("audit: router — dopo il riconoscimento NESSUNA chiamata in più",
-              len(thinker.calls) == 1, str(len(thinker.calls)))
-
-        # Un modello che risponde normalmente NON viene marcato.
-        class Answers(FakeProvider):
-            def complete(self, messages, **kw):
-                return LLMResponse(content="coding")
-        normal = Answers([])
-        check("audit: router — un modello che risponde decide come prima",
-              _router.classify("x", normal) == "coding" and normal not in _router._ROUTER_CANNOT_ANSWER)
-        # Una risposta inattesa NON spegne il router: è un caso occasionale.
-        class Odd(FakeProvider):
-            def complete(self, messages, **kw):
-                return LLMResponse(content="banana")
-        odd = Odd([])
-        _router.classify("x", odd)
-        check("audit: router — un'etichetta inattesa non lo spegne", odd not in _router._ROUTER_CANNOT_ANSWER)
 
         # ── Soglia: una sola fonte, mai zero ─────────────────────────────────
         c = cfg_for(root)
@@ -8061,19 +8441,18 @@ def test_remember_reaches_model():
         cli.console = _Console(file=_io.StringIO(), width=200)
         prov = FakeProvider([LLMResponse(content="primo"), LLMResponse(content="secondo"),
                              LLMResponse(content="terzo")])
-        for ag in cli.agents.values():
-            ag.provider = prov
+        cli.agent.provider = prov
         cli.provider = prov
 
-        cli.run_task("ciao", agent_key="coding")
+        cli.run_task("ciao")
         first = [dict(m) for m in prov.seen[0]]
-        prompt_before = cli.agents["coding"].system_prompt
+        prompt_before = cli.agent.system_prompt
 
         cli._dispatch("/remember il server di staging è 10.0.0.42")
         check("remember→modello: la nota è in coda per il prossimo messaggio",
               cli._pending_notes == ["il server di staging è 10.0.0.42"], str(cli._pending_notes))
 
-        cli.run_task("hai qualcosa da ricordare?", agent_key="coding")
+        cli.run_task("hai qualcosa da ricordare?")
         second = prov.seen[1]
         last_user = [m for m in second if m.get("role") == "user"][-1]["content"]
 
@@ -8087,7 +8466,7 @@ def test_remember_reaches_model():
 
         # ── La cache NON si rompe ────────────────────────────────────────────
         check("remember→modello: il system prompt NON è cambiato a metà sessione",
-              cli.agents["coding"].system_prompt == prompt_before)
+              cli.agent.system_prompt == prompt_before)
         check("remember→modello: la 2ª richiesta contiene la 1ª come prefisso esatto",
               second[:len(first)] == first, f"{len(first)} vs {len(second)}")
         check("remember→modello: nessun messaggio utente consecutivo (template locali)",
@@ -8096,7 +8475,7 @@ def test_remember_reaches_model():
 
         # ── Consegnata UNA volta sola ────────────────────────────────────────
         check("remember→modello: la coda si svuota dopo la consegna", cli._pending_notes == [])
-        cli.run_task("e adesso?", agent_key="coding")
+        cli.run_task("e adesso?")
         third_user = [m for m in prov.seen[2] if m.get("role") == "user"][-1]["content"]
         check("remember→modello: il turno successivo non la ripete",
               _REMEMBER_PREFIX not in third_user, third_user[:80])
@@ -8105,11 +8484,11 @@ def test_remember_reaches_model():
 
         # ── Ai confini entra nel prompt e la coda non la duplica ─────────────
         cli._dispatch("/remember seconda nota")
-        cli._refresh_memory_prompts()                 # confine (/load, /root, …)
+        cli._refresh_memory_prompt()                 # confine (/load, /root, …)
         check("remember→modello: al confine la coda si svuota (niente doppioni)",
               cli._pending_notes == [])
         check("remember→modello: e la nota è nel system prompt",
-              "seconda nota" in cli.agents["coding"].system_prompt)
+              "seconda nota" in cli.agent.system_prompt)
 
         # ── /memory clear: le note in coda non vanno più consegnate ──────────
         cli._dispatch("/remember da cancellare")
@@ -8125,19 +8504,6 @@ def test_remember_reaches_model():
         check("remember→modello: più note consegnate tutte e in ordine",
               delivered.index("prima") < delivered.index("seconda") < delivered.index("task"),
               delivered)
-
-        # ── Il router classifica sul testo ORIGINALE ─────────────────────────
-        seen_route: list[str] = []
-        from flair.core import router as _router
-        real_classify = _router.classify
-        _router.classify = lambda text, *a, **k: (seen_route.append(text), "coding")[1]
-        try:
-            cli._dispatch("/remember nota non per il router")
-            cli.run_task("apri il browser")
-        finally:
-            _router.classify = real_classify
-        check("remember→modello: il router vede solo il testo dell'utente",
-              seen_route == ["apri il browser"], str(seen_route))
     finally:
         _os.chdir(cwd)
         shutil.rmtree(root, ignore_errors=True)
@@ -8173,7 +8539,7 @@ def test_context_told_to_model():
         # ── Knob SPENTO: conversazione identica a prima ──────────────────────
         off = cfg_for(root)
         off.context_tell_model = False
-        agent_off = coding_agent.build(off, two_step_provider())
+        agent_off = main_agent.build(off, two_step_provider())
         agent_off.run("leggi i file")
         check("ctx al modello: knob spento → nessuna nota in conversazione",
               not any(marker in (m.get("content") or "")
@@ -8185,7 +8551,7 @@ def test_context_told_to_model():
         on.context_window, on.compact_threshold_ratio = 100_000, 0.80   # soglia 80k
         on.context_warn_ratio = 0.9                                     # avviso a 72k
         prov = two_step_provider()
-        agent_on = coding_agent.build(on, prov)
+        agent_on = main_agent.build(on, prov)
         agent_on.run("leggi i file")
 
         tools_msgs = [m for m in agent_on.convo.messages if m.get("role") == "tool"]
@@ -8223,7 +8589,7 @@ def test_context_told_to_model():
         big.context_window, big.compact_threshold_ratio = 100_000, 0.80
         big.context_warn_ratio = 0.5                                    # avviso a 40k
         prov2 = two_step_provider()
-        agent_big = coding_agent.build(big, prov2)
+        agent_big = main_agent.build(big, prov2)
         agent_big.run("leggi i file")
         warned = [m for m in agent_big.convo.messages
                   if isinstance(m.get("content"), str) and warn_marker in m["content"]]
@@ -8246,7 +8612,7 @@ def test_context_told_to_model():
         # ── Turno senza tool: nessuna nota, nessun messaggio inventato ───────
         quiet = cfg_for(root)
         quiet.context_tell_model = True
-        agent_q = coding_agent.build(quiet, FakeProvider([LLMResponse(content="ciao")]))
+        agent_q = main_agent.build(quiet, FakeProvider([LLMResponse(content="ciao")]))
         agent_q.run("saluta")
         check("ctx al modello: senza tool non compare (limite dichiarato)",
               not any(marker in (m.get("content") or "")
@@ -8286,8 +8652,9 @@ def test_context_counter():
         check("contatore: senza conversazione non mostra nulla",
               cli._ctx_numbers() is None and cli._ctx_badge() == "")
 
-        cli.last_agent = "coding"
-        agent = cli.agents["coding"]
+        agent = cli.agent
+        agent.convo.messages.append({"role": "user", "content": "primo messaggio"})
+        agent.convo.sent_upto = len(agent.convo.messages)      # già contato nei 40k misurati
         agent.convo.last_prompt_tokens = 40_000
         tokens, threshold, frac = cli._ctx_numbers()
         check("contatore: la soglia è quella di compattazione, non la finestra",
@@ -8380,7 +8747,7 @@ def test_interject_on_interrupt():
                 raise KeyboardInterrupt
             return True
 
-        agent = coding_agent.build(cfg, prov, approve=interrupt_once,
+        agent = main_agent.build(cfg, prov, approve=interrupt_once,
                                    on_interrupt=lambda: ("continue", "usa a.py, non b.py"))
         res = agent.run("scrivi qualcosa")
         check("interject: il turno PROSEGUE invece di chiudersi",
@@ -8405,7 +8772,7 @@ def test_interject_on_interrupt():
         cfg2 = cfg_for(root)
         cfg2.auto_approve = False        # senza gate il Ctrl-C simulato non arriverebbe
         prov2 = FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="c.py", content="1")])])
-        agent2 = coding_agent.build(cfg2, prov2,
+        agent2 = main_agent.build(cfg2, prov2,
                                     approve=lambda n, a: (_ for _ in ()).throw(KeyboardInterrupt()),
                                     on_interrupt=lambda: ("stop", ""))
         res2 = agent2.run("scrivi")
@@ -8418,7 +8785,7 @@ def test_interject_on_interrupt():
         cfg3 = cfg_for(root)
         cfg3.auto_approve = False
         prov3 = FakeProvider([LLMResponse(tool_calls=[tc("write_file", path="d.py", content="1")])])
-        agent3 = coding_agent.build(cfg3, prov3,
+        agent3 = main_agent.build(cfg3, prov3,
                                     approve=lambda n, a: (_ for _ in ()).throw(KeyboardInterrupt()))
         res3 = agent3.run("scrivi")
         check("interject: senza callback il Ctrl-C ferma (script, -p, pipe)",
@@ -8433,7 +8800,7 @@ def test_interject_on_interrupt():
                 return super().complete(messages, **kw)
 
         prov4 = Interrupting([LLMResponse(content="ripreso")])
-        agent4 = coding_agent.build(cfg_for(root), prov4,
+        agent4 = main_agent.build(cfg_for(root), prov4,
                                     on_interrupt=lambda: ("continue", "sii breve"))
         res4 = agent4.run("pensa")
         check("interject: interruzione durante la chiamata → il passo si ripete",
@@ -8454,7 +8821,7 @@ def test_interject_on_interrupt():
 
         cfg5 = cfg_for(root)
         cfg5.auto_approve = False
-        agent5 = coding_agent.build(cfg5, prov5, approve=once,
+        agent5 = main_agent.build(cfg5, prov5, approve=once,
                                     on_interrupt=lambda: ("continue", ""))
         # read_file non è distruttivo: il gate non scatta, quindi si interrompe
         # dalla chiamata al modello per coprire anche il ramo senza nota.
@@ -8493,12 +8860,12 @@ def main():
     test_arg_parse()
     test_usage_normalization()
     test_reasoning_detection()
-    test_router()
     test_apply_edit()
     test_provider_request_path()
     test_streaming_assembly()
-    test_coding_agent()
-    test_general_agent()
+    test_agent_code_task()
+    test_agent_desktop_task()
+    test_single_agent()
     test_approval_gate()
     test_compaction()
     test_safe_split()
@@ -8524,13 +8891,12 @@ def main():
     test_read_documents()
     test_parallel_tools()
     test_cli_session_roundtrip()
-    test_shared_memory()
-    test_router_llm()
+    test_conversation_outlives_agent()
     test_multi_edit()
     test_web_fetch()
     test_runtime_switch_and_context()
     test_streaming_reasoning_order()
-    test_system_write_edit()
+    test_write_edit_absolute_paths()
     test_cli_always_per_tool()
     test_approval_prompt_brackets()
     test_help_renders()
@@ -8561,8 +8927,6 @@ def main():
     test_explore_subagent()
     test_explore_usage_accounting()
     test_explore_usage_on_stop()
-    test_router_usage_accounting()
-    test_router_continuation()
     test_plan_tool()
     test_prune_superseded_rules()
     test_prune_in_agent()

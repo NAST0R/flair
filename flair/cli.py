@@ -1,8 +1,7 @@
 """CLI interattiva (e batch) per flair.
 
-`flair` apre il REPL (instrada da solo tra agente coding e generico); `flair -p "..."`
-esegue un singolo task ed esce. I flag di avvio sono documentati da `flair -h`; i
-comandi disponibili nel REPL da `/help`.
+`flair` apre il REPL; `flair -p "..."` esegue un singolo task ed esce. I flag di
+avvio sono documentati da `flair -h`; i comandi disponibili nel REPL da `/help`.
 """
 
 from __future__ import annotations
@@ -27,12 +26,10 @@ from rich.status import Status
 from rich.table import Table
 from rich.text import Text
 
-from . import __version__, hooks, lineinput, prompts
-from .agents import coding as coding_agent
-from .agents import general as general_agent
+from . import __version__, hooks, lineinput
+from .agents import main as main_agent
 from .checkpoints import Checkpoints
 from .config import Config, load_config
-from .core import router
 from .core.agent import _INTERRUPTED_REPLY, _SUMMARY_HEADER, Approval, Conversation, content_text
 from .core.tool import ToolError
 from .llm import Usage, create_provider
@@ -125,8 +122,7 @@ def exit_code_for(reason: str) -> int:
 _FILE_WRITE_TOOLS = {"write_file", "edit_file", "multi_edit"}
 
 
-def build_result_json(agent_key: str | None, task: str, result, tool_events: list[dict],
-                      cost_usd: float) -> dict:
+def build_result_json(task: str, result, tool_events: list[dict], cost_usd: float) -> dict:
     """Oggetto machine-readable di un turno one-shot (modalità --json). Puro e
     serializzabile: riassume esito, risposta, passi, usage/costo, tool e file toccati."""
     u = result.usage
@@ -140,7 +136,6 @@ def build_result_json(agent_key: str | None, task: str, result, tool_events: lis
                 files.append(p)
     return {
         "ok": result.stopped_reason == "done",
-        "agent": agent_key,
         "stopped_reason": result.stopped_reason,
         "response": result.content or "",
         "steps": result.steps,
@@ -183,15 +178,12 @@ def _read_template(path: Path) -> str:
 # confrontavano i prefissi con startswith, e "/documenta il codice" finiva
 # all'handler di "/do" con il task mutilato in "cumenta il codice".
 _COMMANDS: tuple[tuple[str, str, str, str], ...] = (
-    ("code", "/code <task>", "force the coding agent", "_cmd_code"),
-    ("do", "/do <task>", "force the general agent", "_cmd_do"),
     ("think", "/think <task>", "first step with the thinking model", "_cmd_think"),
-    ("agent", "/agent", "show the current (sticky) agent", "_cmd_agent"),
-    ("tools", "/tools", "list the active agent's tools", "_cmd_tools"),
-    ("provider", "/provider [name]", "show or switch provider (deepseek|openai)", "_cmd_provider"),
+    ("tools", "/tools", "list the tools available in this session", "_cmd_tools"),
+    ("provider", "/provider [name]", "show or switch provider (deepseek|openai|local)", "_cmd_provider"),
     ("model", "/model <name>", "switch the fast model at runtime", "_cmd_model"),
     ("think-model", "/think-model <name>", "switch the thinking model at runtime", "_cmd_think_model"),
-    ("compact", "/compact", "compact the active agent's context now", "_cmd_compact"),
+    ("compact", "/compact", "compact the context now", "_cmd_compact"),
     ("plan", "/plan [on|off]", "plan mode: the agent describes the changes without making them", "_cmd_plan"),
     ("permissions", "/permissions", "the permission rules in force for this session", "_cmd_permissions"),
     ("context", "/context", "what is filling the context, by category", "_cmd_context"),
@@ -204,8 +196,8 @@ _COMMANDS: tuple[tuple[str, str, str, str], ...] = (
     ("sessions", "/sessions", "list saved sessions", "_cmd_sessions"),
     ("memory", "/memory [clear|forget <n>]", "show the session memory, clear it, or forget one note", "_cmd_memory"),
     ("remember", "/remember <note>", "jot a durable note into session memory yourself", "_cmd_remember"),
-    ("reset", "/reset", "reset the shared conversation", "_cmd_reset"),
-    ("root", "/root <path>", "change the working folder (coding + general; reloads instructions)", "_cmd_root"),
+    ("reset", "/reset", "reset the conversation", "_cmd_reset"),
+    ("root", "/root <path>", "change the working folder (reloads the project instructions)", "_cmd_root"),
     ("img", "/img <path> [prompt]", "attach an image to the turn (vision endpoints only)", "_cmd_img"),
     ("jobs", "/jobs [stop <id>]", "background jobs still running (or stop one)", "_cmd_jobs"),
     ("help", "/help", "this help", "_cmd_help"),
@@ -228,12 +220,10 @@ class CLI:
     def __init__(self, cfg: Config) -> None:
         self.cfg = cfg
         self.console = Console()
-        # Allinea subito la directory di processo a cfg.root: la root vale così anche
-        # per l'agente general (vedi _chdir_root). Allo startup root == cwd se non è
-        # stata passata, quindi di norma è un no-op.
+        # Allinea subito la directory di processo a cfg.root (vedi _chdir_root). Allo
+        # startup root == cwd se non è stata passata, quindi di norma è un no-op.
         self._chdir_root()
         self.provider = create_provider(cfg)
-        self.last_agent: str | None = None
         self._mid_line = False
         self._turn_tools: list[dict] = []
         self._always_allow: set[str] = set()
@@ -264,17 +254,14 @@ class CLI:
             setup_file_logging(cfg.log_dir)
             self.logger = SessionLogger(cfg.log_dir)
 
-        # Memoria CONDIVISA: i due agenti ragionano sulla stessa conversazione, così
-        # un cambio di agente (anche se il router sbaglia) non perde il contesto.
+        # La conversazione appartiene alla sessione, non all'agente: sopravvive a
+        # /root e a /provider, che l'agente lo ricostruiscono o lo riconfigurano.
         self.convo = Conversation()
-        self.agents = {
-            "coding": coding_agent.build(cfg, self.provider, conversation=self.convo, **self._callbacks()),
-            "general": general_agent.build(cfg, self.provider, conversation=self.convo, **self._callbacks()),
-        }
+        self.agent = main_agent.build(cfg, self.provider, conversation=self.convo, **self._callbacks())
         # Memoria di SESSIONE: fatti durevoli, ancorati alla sessione (non alla root).
-        # Condivisa per riferimento dai due agenti via ToolContext (tool `remember`);
-        # iniettata nel system prompt SOLO ai confini di sessione (qui, /load,
-        # /memory clear) così il prefisso in cache non si rompe mai a metà lavoro.
+        # Raggiunge i tool via ToolContext (tool `remember`); è iniettata nel system
+        # prompt SOLO ai confini di sessione (qui, /load, /memory clear) così il
+        # prefisso in cache non si rompe mai a metà lavoro.
         self.memory = SessionMemory(max_chars=cfg.memory_max_chars)
         # --think in modalità interattiva: default di sessione per ogni turno.
         # Prima veniva letto solo nel one-shot -p e nel REPL non faceva NULLA,
@@ -285,10 +272,10 @@ class CLI:
         self._think_status: Status | None = None
         self._think_chars = 0
         self._think_t0 = 0.0
-        self._base_prompts = {k: ag.system_prompt for k, ag in self.agents.items()}
+        self._base_prompt = self.agent.system_prompt
         # Registro dei job in background: uno per sessione, condiviso per riferimento
-        # con entrambi gli agenti (e con i worker paralleli, che ricevono un ctx
-        # isolato ma la stessa istanza). I processi vengono terminati su OGNI uscita
+        # con l'agente (e con i worker paralleli, che ricevono un ctx isolato ma la
+        # stessa istanza). I processi vengono terminati su OGNI uscita
         # (v. _shutdown_jobs): un comando che sopravvive a flair è un bug, non una
         # feature.
         self.jobs = BackgroundJobs(max_jobs=cfg.bg_max_jobs, buffer_chars=cfg.bg_buffer_chars,
@@ -296,9 +283,8 @@ class CLI:
                                    keep_finished=cfg.bg_keep_finished)
         # Checkpoint dei file per /rewind e /diff: uno per sessione, come i job.
         self.checkpoints = Checkpoints()
-        for ag in self.agents.values():
-            self._attach_session_state(ag)
-        self._refresh_memory_prompts()
+        self._attach_session_state()
+        self._refresh_memory_prompt()
 
     def _shutdown_jobs(self) -> None:
         """Termina i job ancora vivi. Chiamata su TUTTE le uscite (fine del REPL,
@@ -327,45 +313,41 @@ class CLI:
         )
 
     def _chdir_root(self) -> None:
-        """Allinea la directory di processo a cfg.root. La modalità coding usa già
-        cwd=root nei comandi; questo allineamento estende la stessa cartella di lavoro
-        anche all'agente general (che resta SENZA confinamento, ma eredita la cwd):
-        così «crea un report nella cartella attuale» è coerente con la root impostata."""
+        """Allinea la directory di processo a cfg.root. I tool risolvono già i percorsi
+        relativi rispetto alla root; questo allineamento fa valere la stessa cartella
+        anche per ciò che i tool non controllano (un comando che apre un file relativo,
+        un programma lanciato), così «la cartella attuale» è una sola per tutti."""
         try:
             os.chdir(self.cfg.root)
         except OSError as exc:
             self.console.print(f"[yellow]⚠ could not change directory to {self.cfg.root}: {exc}[/yellow]")
 
-    def _attach_session_state(self, agent) -> None:
-        """Collega a un agente lo stato che appartiene alla SESSIONE e non a lui:
+    def _attach_session_state(self) -> None:
+        """Collega all'agente lo stato che appartiene alla SESSIONE e non a lui:
         memoria, job in background, checkpoint, modalità piano. Un solo punto, usato
-        alla creazione e ogni volta che un agente viene ricostruito — aggiungere uno
+        alla creazione e ogni volta che l'agente viene ricostruito — aggiungere uno
         stato nuovo e dimenticarlo in uno dei due posti è già successo tre volte."""
-        agent.ctx.memory = self.memory
-        agent.ctx.jobs = self.jobs
-        agent.ctx.checkpoints = self.checkpoints
-        agent.ctx.plan_mode = self.plan_mode
+        ctx = self.agent.ctx
+        ctx.memory = self.memory
+        ctx.jobs = self.jobs
+        ctx.checkpoints = self.checkpoints
+        ctx.plan_mode = self.plan_mode
 
     def _apply_root(self, new_root: Path) -> None:
         """Cambia la root a runtime (comando /root): aggiorna cfg.root, allinea la
-        directory di processo e ricostruisce il coding agent per ricaricare le
-        istruzioni di progetto, preservando la memoria condivisa. La memoria di
-        SESSIONE non viene toccata: è ancorata alla sessione, non al percorso."""
+        directory di processo e ricostruisce l'agente, perché il suo prompt nomina
+        la cartella di lavoro e ne carica le istruzioni di progetto. Conversazione e
+        stato di sessione (memoria, job, checkpoint, modalità piano) restano."""
         self.cfg.root = new_root
         self._chdir_root()
-        self.agents["coding"] = coding_agent.build(self.cfg, self.provider, conversation=self.convo, **self._callbacks())
-        self._base_prompts["coding"] = self.agents["coding"].system_prompt
-        # L'agente ricostruito riceve TUTTO lo stato di sessione, non solo la memoria:
-        # prima perdeva il registro dei job, i checkpoint e la modalità piano — che
-        # restava accesa nel prompt ma non valeva più per lui.
-        self._attach_session_state(self.agents["coding"])
-        # Anche l'agente generico sa in che cartella si trova: va aggiornato.
-        self._base_prompts["general"] = prompts.load("general") + prompts.location(new_root)
-        self._refresh_memory_prompts()
+        self.agent = main_agent.build(self.cfg, self.provider, conversation=self.convo, **self._callbacks())
+        self._base_prompt = self.agent.system_prompt
+        self._attach_session_state()
+        self._refresh_memory_prompt()
 
     def _switch_provider(self, target: str) -> bool:
         """Cambia provider a runtime (/provider). Oltre a ricreare il client,
-        riallinea OGNI riferimento che gli agenti tengono al provider — incluso
+        riallinea OGNI riferimento che l'agente tiene al provider — incluso
         ctx.provider, usato dai tool che delegano (explore): senza, il percorso
         sequenziale costruiva il sub-agente sul provider VECCHIO (client, chiave
         e listino di prima). Ritorna False su target sconosciuto (nulla cambia)."""
@@ -374,9 +356,8 @@ class CLI:
         self.cfg.provider = target
         self.cfg.refresh_pricing()
         self.provider = create_provider(self.cfg)
-        for a in self.agents.values():
-            a.provider = self.provider
-            a.ctx.provider = self.provider
+        self.agent.provider = self.provider
+        self.agent.ctx.provider = self.provider
         self._announce_provider_profile()
         return True
 
@@ -390,14 +371,13 @@ class CLI:
                                "passback, flat pricing — set FLAIR_PRICE_* to the host's card; "
                                "FLAIR_DEEPSEEK_FIRST_PARTY=true to force the full protocol)[/dim]")
 
-    def _refresh_memory_prompts(self) -> None:
-        """(Ri)compone i system prompt: base (prompt + istruzioni di progetto) + blocco
+    def _refresh_memory_prompt(self) -> None:
+        """(Ri)compone il system prompt: base (prompt + istruzioni di progetto) + blocco
         memoria. Da chiamare SOLO ai confini di sessione (avvio, /load, /memory clear,
         /root): lì la cache del prefisso si rinnova comunque, quindi è gratis. Memoria
         vuota o disabilitata → prompt base, zero caratteri in più."""
         block = self.memory.block() if self.cfg.memory_enabled else ""
-        for key, ag in self.agents.items():
-            ag.system_prompt = self._base_prompts[key] + block
+        self.agent.system_prompt = self._base_prompt + block
         # Da qui le note stanno nel system prompt: consegnarle anche nel prossimo
         # messaggio le duplicherebbe. Vale anche per /memory clear, dove le note
         # in coda sono state cancellate e non vanno più consegnate.
@@ -407,10 +387,7 @@ class CLI:
     # ── sessioni (persistenza) ────────────────────────────────────────────────
 
     def _session_state(self) -> dict:
-        return {
-            "last_agent": self.last_agent,
-            "conversation": self.convo.dump(),
-        }
+        return {"conversation": self.convo.dump()}
 
     def _remember_note(self, note: str) -> None:
         # Porta manuale sulla memoria di sessione: stessa meccanica e stesse
@@ -469,7 +446,6 @@ class CLI:
         self.convo.load(convo_state)
         self.checkpoints.clear()   # i checkpoint riguardano la conversazione di prima
         self._plan_told = False
-        self.last_agent = state.get("last_agent")
         self.session_name = name
         # Ripristina la memoria della sessione (sidecar assente/illeggibile → vuota:
         # le sessioni pre-memoria si caricano senza errori) e ricompone i prompt.
@@ -479,7 +455,7 @@ class CLI:
             if truncated:
                 self.console.print("[yellow]⚠ memory over the cap: loaded truncated "
                                    f"({self.memory.used_chars()}/{self.memory.max_chars} chars).[/yellow]")
-            self._refresh_memory_prompts()
+            self._refresh_memory_prompt()
         return True
 
     # ── callback UI ─────────────────────────────────────────────────────────
@@ -499,13 +475,13 @@ class CLI:
         self._mid_line = not piece.endswith("\n")
 
     def _ctx_numbers(self) -> tuple[int, int, float] | None:
-        """(token stimati, soglia di compattazione, frazione della soglia) per
-        l'agente attivo. Il riferimento è la SOGLIA, non la finestra: con un
-        rapporto di 0.82 su 80K la compattazione parte a 65K, e mostrare 80K
+        """(token stimati, soglia di compattazione, frazione della soglia), o None
+        finché non c'è una conversazione. Il riferimento è la SOGLIA, non la finestra:
+        con un rapporto di 0.82 su 80K la compattazione parte a 65K, e mostrare 80K
         farebbe sembrare lontano un limite che è dietro l'angolo."""
-        if not self.last_agent:
+        if not self.convo.messages:
             return None
-        tokens, _frac = self.agents[self.last_agent].context_fill()
+        tokens, _frac = self.agent.context_fill()
         threshold = self.cfg.compact_threshold
         return tokens, threshold, tokens / threshold
 
@@ -701,14 +677,14 @@ class CLI:
         """Anteprima dell'effetto per i tool distruttivi (diff per edit/write)."""
         try:
             if name == "write_file":
-                p = fs.resolve(self.cfg.root, args.get("path", ""))
+                p = fs.resolve(self.cfg.root, args.get("path", ""), self.cfg.confine_writes)
                 old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
                 content = args.get("content", "")
                 # In append l'effetto è old + content: mostra solo le aggiunte.
                 new = old + content if fs.as_bool(args.get("append", False)) else content
                 return self._diff_panel(name, fs.display(self.cfg.root, p), old, new)
             if name == "edit_file":
-                p = fs.resolve(self.cfg.root, args.get("path", ""))
+                p = fs.resolve(self.cfg.root, args.get("path", ""), self.cfg.confine_writes)
                 old = p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
                 try:
                     new, _ = fs.apply_edit(old, args.get("old_string", ""), args.get("new_string", ""),
@@ -748,12 +724,12 @@ class CLI:
 
     # ── esecuzione ──────────────────────────────────────────────────────────
 
-    def _safe_run_task(self, task: str, agent_key: str | None = None, think: bool = False) -> None:
+    def _safe_run_task(self, task: str, think: bool = False) -> None:
         """Esegue un turno proteggendo la REPL. Ctrl-C interrompe il turno e riporta al
         prompt; un errore (es. timeout di rete del modello esaurita la coda di retry)
         viene segnalato senza far crashare flair. La conversazione resta utilizzabile."""
         try:
-            self.run_task(task, agent_key=agent_key, think=think)
+            self.run_task(task, think=think)
         except KeyboardInterrupt:
             self._newline_if_needed()
             self.console.print("[yellow]⏹ Turn interrupted. You're back at the prompt.[/yellow]\n")
@@ -772,8 +748,7 @@ class CLI:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
 
-    def run_once(self, task: str, agent_key: str | None = None, think: bool = False,
-                 attachments: list[dict] | None = None) -> int:
+    def run_once(self, task: str, think: bool = False, attachments: list[dict] | None = None) -> int:
         """Esegue un singolo task (modalità `-p`) e ritorna un exit code per gli script:
         0 done, 2 max-step, 3 loop, 4 fermato (serviva approvazione o stop), 5 budget,
         1 errore, 130 interruzione. In modalità --json emette SEMPRE un oggetto su stdout
@@ -783,11 +758,11 @@ class CLI:
         # altrimenti un one-shot in uno script lascerebbe processi vivi a ogni giro.
         try:
             try:
-                result = self.run_task(task, agent_key=agent_key, think=think, attachments=attachments)
+                result = self.run_task(task, think=think, attachments=attachments)
             except KeyboardInterrupt:
                 self._newline_if_needed()
                 if self.output_mode == "json":
-                    self._emit_json({"ok": False, "agent": self.last_agent, "stopped_reason": "interrupted",
+                    self._emit_json({"ok": False, "stopped_reason": "interrupted",
                                      "response": "", "error": "interrupted"})
                 elif self.output_mode == "human":
                     self.console.print("[yellow]⏹ Interrupted.[/yellow]")
@@ -795,7 +770,7 @@ class CLI:
             except Exception as exc:  # noqa: BLE001
                 self._newline_if_needed()
                 if self.output_mode == "json":
-                    self._emit_json({"ok": False, "agent": self.last_agent, "stopped_reason": "error",
+                    self._emit_json({"ok": False, "stopped_reason": "error",
                                      "response": "", "error": f"{type(exc).__name__}: {exc}"})
                 elif self.output_mode == "human":
                     self.console.print(f"[red]⚠ Error: {type(exc).__name__}: {exc}[/red]")
@@ -803,7 +778,7 @@ class CLI:
 
             if self.output_mode == "json":
                 cost = self.provider.estimate_cost(result.usage, self.cfg)
-                self._emit_json(build_result_json(self.last_agent, task, result, self._turn_tools, cost))
+                self._emit_json(build_result_json(task, result, self._turn_tools, cost))
             elif self.output_mode == "quiet":
                 sys.stdout.write((result.content or "") + "\n")
                 sys.stdout.flush()
@@ -840,9 +815,7 @@ class CLI:
         CACHE: la nota entra come parte di un messaggio NUOVO, quindi è
         append-only e il prefisso già inviato resta byte-identico. È un prefisso
         del messaggio dell'utente e non un messaggio a sé: due messaggi utente
-        consecutivi sono rifiutati da alcuni template di chat dei server locali.
-        Il router classifica sul testo originale (v. run_task): le note non devono
-        spostare la scelta dell'agente."""
+        consecutivi sono rifiutati da alcuni template di chat dei server locali."""
         # Una nota rimossa nel frattempo (dall'agente con `forget`) non va più
         # consegnata: si consegna solo ciò che è ancora in memoria.
         notes = [n for n in self._pending_notes if n in self.memory.notes]
@@ -857,14 +830,9 @@ class CLI:
             return task
         return "\n".join(lines) + f"\n\n{task}"
 
-    def run_task(self, task: str, agent_key: str | None = None, think: bool = False,
-                 attachments: list[dict] | None = None):
-        if agent_key is None:
-            agent_key = router.classify(task, self.provider, self.last_agent, convo=self.convo)
-        self.last_agent = agent_key
-        agent = self.agents[agent_key]
+    def run_task(self, task: str, think: bool = False, attachments: list[dict] | None = None):
         # Allegati (/img, --image): il content del turno diventa multipart, ma il
-        # router classifica sul TESTO e il JSONL logga il testo — mai i blob base64.
+        # JSONL logga il testo — mai i blob base64.
         self.checkpoints.begin_turn(self.convo.messages)
         delivered = self._deliver_notes(task)
         content: str | list = delivered
@@ -878,22 +846,20 @@ class CLI:
         self._turn_rewrote = False
         human = self.output_mode == "human"
 
-        if human:
-            self.console.print(f"[dim]→ agent: {agent_key}[/dim]")
         if human and self.cfg.stream:
-            self.console.print(f"[bold cyan]flair · {agent_key}[/bold cyan]")
+            self.console.print("[bold cyan]flair[/bold cyan]")
             try:
-                result = agent.run(content, think=think)
+                result = self.agent.run(content, think=think)
             finally:
                 self._stop_thinking()   # rete di sicurezza: mai spinner orfani su errore
             self._newline_if_needed()
             self.console.print()
         else:
-            result = agent.run(content, think=think)
+            result = self.agent.run(content, think=think)
             if human and result.stopped_reason not in ("stopped", "budget"):
                 self.console.print(Panel(
                     Markdown(result.content or "(empty)"),
-                    title=f"[bold cyan]flair · {agent_key}[/bold cyan]",
+                    title="[bold cyan]flair[/bold cyan]",
                     border_style="cyan", padding=(1, 2),
                 ))
 
@@ -915,7 +881,7 @@ class CLI:
                                    "model (without --think) for tool work.[/yellow]")
 
         if self.logger:
-            self.logger.log_turn(agent_key, task, result, self._turn_tools,
+            self.logger.log_turn(task, result, self._turn_tools,
                                  cache_breaks=self.convo.cache_breaks,
                                  provider=self.cfg.provider, model=self.cfg.active.model,
                                  cost_usd=self.provider.estimate_cost(result.usage, self.cfg))
@@ -924,7 +890,7 @@ class CLI:
             self._print_turn(result.usage, result.steps, result.stopped_reason)
             self._print_session()
         self._save_session()
-        hooks.stop(self.cfg, agent=agent_key, stopped_reason=result.stopped_reason, steps=result.steps,
+        hooks.stop(self.cfg, stopped_reason=result.stopped_reason, steps=result.steps,
                    cost_usd=round(self.provider.estimate_cost(result.usage, self.cfg), 6),
                    response=(result.content or "")[:4000])
         return result
@@ -975,13 +941,12 @@ class CLI:
 
     def _print_session(self) -> None:
         self.console.print(f"[dim]  session   · {self._cost_line(self._session_usage())}[/dim]")
-        if self.last_agent:
-            nums = self._ctx_numbers()
-            if nums is not None:
-                tokens, threshold, frac = nums
-                self.console.print(
-                    f"[dim]  context   · {self.last_agent}: {round(frac * 100)}% of the compaction "
-                    f"threshold ({_kfmt(tokens)}/{_kfmt(threshold)}, window {_kfmt(self.cfg.context_window)})[/dim]")
+        nums = self._ctx_numbers()
+        if nums is not None:
+            tokens, threshold, frac = nums
+            self.console.print(
+                f"[dim]  context   · {round(frac * 100)}% of the compaction "
+                f"threshold ({_kfmt(tokens)}/{_kfmt(threshold)}, window {_kfmt(self.cfg.context_window)})[/dim]")
         self._maybe_cost_warn()
         self.console.print()
 
@@ -1031,22 +996,32 @@ class CLI:
             "flair --session work, flair --continue, flair --provider openai.[/dim]\n")
 
     def _print_tools(self) -> None:
-        key = self.last_agent or "general"
         table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold cyan",
                       padding=(0, 3, 0, 0), border_style="dim")
         table.add_column("tool", style="bold", no_wrap=True)
         table.add_column("what it does", style="dim")
-        for name, desc in self.agents[key].toolset.catalog():
+        catalog = self.agent.toolset.catalog()
+        for name, desc in catalog:
             icon = _TOOL_ICON.get(name, "🔧")
             line = " ".join(desc.split())                  # normalizza gli spazi
             if len(line) > 100:
                 line = line[:99] + "…"
             table.add_row(Text(f"{icon} {name}"), line)
         self.console.print(table)
-        self.console.print(
-            f"[dim]Tools of the «{key}» agent"
-            f"{' (sticky)' if self.last_agent else ' (default; no turn yet)'}. "
-            "Switch agent with /code, /do.[/dim]\n")
+        # Un tool che manca non deve essere un mistero: qui si vede cosa c'è nel
+        # pacchetto e non in questa sessione (gruppo spento, sola lettura, PowerShell
+        # non installato), e fin dove arrivano le modifiche ai file.
+        names = {name for name, _desc in catalog}
+        note = f"{len(names)} tools"
+        if self.cfg.confine_reads:
+            note += " · reads confined to the working directory"
+        if "write_file" in names:
+            note += " · file changes " + ("stay inside the working directory" if self.cfg.confine_writes
+                                          else "are allowed anywhere")
+        missing = sorted(all_tool_names() - names)
+        if missing:
+            note += f" · not in this session: {', '.join(missing)}"
+        self.console.print(f"[dim]{note}[/dim]\n")
 
     # ── Handler dei comandi ──────────────────────────────────────────────────
     # Uno per voce di _COMMANDS. Ognuno riceve gli ARGOMENTI già separati dal nome
@@ -1059,14 +1034,10 @@ class CLI:
     def _cmd_tools(self, arg: str) -> None:
         self._print_tools()
 
-    def _cmd_agent(self, arg: str) -> None:
-        self.console.print(f"[dim]current agent (sticky): {self.last_agent or 'none'}[/dim]\n")
-
     def _cmd_reset(self, arg: str) -> None:
         self.convo.reset()
         self.checkpoints.clear()
         self._plan_told = False        # conversazione nuova: se la modalità è accesa va ridetta
-        self.last_agent = None
         self.console.print("[yellow]conversation cleared.[/yellow]\n")
 
     def _cmd_cost(self, arg: str) -> None:
@@ -1103,7 +1074,7 @@ class CLI:
                 return
             if ans in ("y", "yes", "si", "sì"):
                 self.memory.clear()
-                self._refresh_memory_prompts()   # confine esplicito: il prompt perde il blocco
+                self._refresh_memory_prompt()   # confine esplicito: il prompt perde il blocco
                 self._save_session()             # se la sessione è salvata, rimuove anche il sidecar
                 self.console.print("[yellow]memory cleared.[/yellow]\n")
             return
@@ -1136,11 +1107,10 @@ class CLI:
             self.console.print(f"[yellow]session '{name}' not found.[/yellow]\n")
 
     def _cmd_compact(self, arg: str) -> None:
-        if self.last_agent:
-            if not self.agents[self.last_agent].compact():
-                self.console.print("[dim]nothing to compact.[/dim]\n")
-        else:
+        if not self.convo.messages:
             self.console.print("[dim]no active conversation.[/dim]\n")
+        elif not self.agent.compact():
+            self.console.print("[dim]nothing to compact.[/dim]\n")
 
     def _cmd_provider(self, arg: str) -> None:
         target = arg.strip().lower()
@@ -1177,9 +1147,7 @@ class CLI:
             self.console.print(f"[yellow]nonexistent folder: {new_root}[/yellow]\n")
         else:
             self._apply_root(new_root)
-            self.console.print(
-                f"[yellow]root → {self.cfg.root} "
-                "(working folder for coding and general)[/yellow]\n")
+            self.console.print(f"[yellow]root → {self.cfg.root}[/yellow]\n")
 
     def _cmd_img(self, arg: str) -> None:
         parts = arg.split(None, 1)
@@ -1272,8 +1240,7 @@ class CLI:
 
     def _set_plan_mode(self, on: bool) -> None:
         self.plan_mode = on
-        for ag in self.agents.values():
-            ag.ctx.plan_mode = on
+        self.agent.ctx.plan_mode = on
 
     def _prompt_markup(self) -> str:
         """Il prompt del REPL: contatore del contesto, e il segnale della modalità
@@ -1365,11 +1332,9 @@ class CLI:
         self.console.print()
 
     def _cmd_context(self, arg: str) -> None:
-        """Cosa occupa il contesto dell'agente attivo, per categoria. Stima con lo
-        stesso stimatore della compattazione, così i numeri sono confrontabili con
-        il contatore e con la soglia."""
-        key = self.last_agent or "coding"
-        agent = self.agents[key]
+        """Cosa occupa il contesto, per categoria. Stima con lo stesso stimatore della
+        compattazione, così i numeri sono confrontabili con il contatore e con la soglia."""
+        agent = self.agent
         est = agent._estimate_tokens
         img = getattr(self.cfg, "image_token_estimate", 1200)
         msgs = self.convo.messages
@@ -1389,7 +1354,7 @@ class CLI:
         measured = agent.context_fill()[0] or estimated
         threshold = self.cfg.compact_threshold
         table = Table(box=box.SIMPLE, show_header=True, header_style="bold")
-        table.add_column(f"context · {key}")
+        table.add_column("context")
         table.add_column("≈ tokens", justify="right")
         table.add_column("share", justify="right")
         for label, n in rows:
@@ -1447,14 +1412,6 @@ class CLI:
         builtin = {n for n, *_ in _COMMANDS}
         return sorted((n, p) for n, p in found.items() if n not in builtin)
 
-    def _cmd_code(self, arg: str) -> None:
-        if arg:
-            self._safe_run_task(arg, agent_key="coding", think=self.default_think)
-
-    def _cmd_do(self, arg: str) -> None:
-        if arg:
-            self._safe_run_task(arg, agent_key="general", think=self.default_think)
-
     def _cmd_think(self, arg: str) -> None:
         if arg:
             self._safe_run_task(arg, think=True)
@@ -1462,9 +1419,9 @@ class CLI:
     def _dispatch(self, line: str) -> bool:
         """Esegue una riga del REPL; ritorna False quando la sessione va chiusa.
 
-        Il match è sul PRIMO TOKEN ESATTO, non per prefisso: la vecchia catena di
-        `low.startswith("/do")` intercettava anche "/documenta il codice" e mandava
-        all'agente generico il task mutilato "cumenta il codice". E una riga che
+        Il match è sul PRIMO TOKEN ESATTO, non per prefisso: una catena di
+        `startswith` faceva finire "/documenta il codice" all'handler di un comando
+        più corto, col task mutilato in "cumenta il codice". E una riga che
         inizia con "/" ma non è un comando non viene più spedita al modello come
         task — un typo (`/comapct`) costava un turno a pagamento: ora riceve un
         suggerimento, calcolato sui nomi della tabella."""
@@ -1501,14 +1458,14 @@ class CLI:
         sess_note = f" | session: {self.session_name}" if self.session_name else ""
         self.console.print(Panel(
             Text.from_markup(
-                f"[bold cyan]flair {__version__}[/bold cyan] [dim]— AI assistant (coding + general)[/dim]\n"
+                f"[bold cyan]flair {__version__}[/bold cyan] [dim]— agentic AI assistant[/dim]\n"
                 f"[dim]provider: {self.cfg.provider} | model: {pc.model} | thinking: {pc.think_model}"
                 f"{' | think: ON every turn' if self.default_think else ''}{sess_note}\n"
                 f"root: {self.cfg.root}{log_note}[/dim]"
             ),
             border_style="cyan", padding=(1, 2),
         ))
-        self.console.print('[dim]/help for commands. Type a request (coding or general); '
+        self.console.print('[dim]/help for commands. Type a request; '
                            'a line with just """ opens a multi-line block.[/dim]\n')
         self._announce_provider_profile()
         if self.convo.messages:
@@ -1575,12 +1532,11 @@ def _build_parser() -> argparse.ArgumentParser:
     """Costruisce il parser dei flag di avvio. Estratto da main() per poterlo
     testare direttamente (es. la regressione: --provider deve accettare 'local',
     come già fanno FLAIR_PROVIDER e il comando /provider del REPL)."""
-    ap = argparse.ArgumentParser(prog="flair", description="Agentic AI assistant (coding + general) on DeepSeek/OpenAI.")
+    ap = argparse.ArgumentParser(prog="flair", description="Agentic AI assistant on DeepSeek, OpenAI or a local endpoint.")
     ap.add_argument("--version", action="version", version=f"flair {__version__}")
     ap.add_argument("-p", "--prompt", help="run a single task and exit (use '-' to read from stdin)")
     ap.add_argument("--provider", choices=["deepseek", "openai", "local"], help="LLM provider")
-    ap.add_argument("--agent", choices=["coding", "general", "auto"], default="auto", help="force an agent (default: auto)")
-    ap.add_argument("--root", help="working root for the coding agent")
+    ap.add_argument("--root", help="working directory (default: the current one)")
     ap.add_argument("--think", action="store_true", help="use the thinking model (one-shot: the task; REPL: every turn of the session)")
     ap.add_argument("--image", action="append", metavar="PATH",
                     help="with -p: attach an image to the task (repeatable; vision endpoints only)")
@@ -1663,19 +1619,18 @@ def main(argv: list[str] | None = None) -> int:
         prompt = prompt.strip()
         if not prompt:
             if json_mode:
-                cli._emit_json({"ok": False, "agent": None, "stopped_reason": "error",
+                cli._emit_json({"ok": False, "stopped_reason": "error",
                                 "response": "", "error": "empty prompt"})
             else:
                 console.print("[red]Empty prompt.[/red]")
             return 1
-        key = None if args.agent == "auto" else args.agent
         attachments: list[dict] | None = None
         if args.image:
             if not getattr(cfg.active, "vision", False):
                 msg = ("the current provider/endpoint has no vision support "
                        "(set DEEPSEEK_VISION / OPENAI_VISION / LOCAL_VISION=true)")
                 if json_mode:
-                    cli._emit_json({"ok": False, "agent": None, "stopped_reason": "error",
+                    cli._emit_json({"ok": False, "stopped_reason": "error",
                                     "response": "", "error": msg})
                 else:
                     console.print(f"[red]--image: {msg}.[/red]")
@@ -1686,13 +1641,13 @@ def main(argv: list[str] | None = None) -> int:
                     part, _note = images.load_image_part(cfg, Path(raw).expanduser().resolve())
                 except ToolError as exc:
                     if json_mode:
-                        cli._emit_json({"ok": False, "agent": None, "stopped_reason": "error",
+                        cli._emit_json({"ok": False, "stopped_reason": "error",
                                         "response": "", "error": str(exc)})
                     else:
                         console.print(f"[red]--image: {exc}[/red]")
                     return 1
                 attachments.append(part)
-        return cli.run_once(prompt, agent_key=key, think=args.think, attachments=attachments)
+        return cli.run_once(prompt, think=args.think, attachments=attachments)
     cli.default_think = bool(args.think)
     cli.repl()
     return 0

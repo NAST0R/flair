@@ -61,8 +61,8 @@ class RewindReport:
 
 
 class Checkpoints:
-    """Registro dei checkpoint della sessione, condiviso fra gli agenti come la
-    memoria e i job (vive nel contesto dei tool)."""
+    """Registro dei checkpoint della sessione: vive nel contesto dei tool, come la
+    memoria e i job, e passa intatto all'agente ricostruito da /root."""
 
     def __init__(self, max_turns: int = MAX_TURNS, max_file_bytes: int = MAX_FILE_BYTES,
                  max_total_bytes: int = MAX_TOTAL_BYTES) -> None:
@@ -208,21 +208,22 @@ class Checkpoints:
 
 # ── Aggancio per i tool ──────────────────────────────────────────────────────
 # Un solo punto di passaggio per tutte le scritture dei tool: prepara lo
-# snapshot, esegue, conferma solo se la scrittura è riuscita, e (per il coding
-# agent) accoda l'esito del controllo dopo l'edit.
+# snapshot, esegue, conferma solo se la scrittura è riuscita, e accoda l'esito
+# del controllo dopo l'edit.
 
 def _failed(out: str) -> bool:
     """L'esito di un tool che NON ha scritto nulla: errore o nessuna modifica."""
     return out.startswith(("❌", "⚠️"))
 
 
-def tracked_write(ctx, root, path: str, write, check: bool = False) -> str:
-    """Esegue `write()` (la scrittura vera) dentro il checkpoint del turno."""
+def tracked_write(ctx, path: str, write) -> str:
+    """Esegue `write()` (la scrittura vera) dentro il checkpoint del turno, e poi il
+    controllo dopo l'edit, se configurato (FLAIR_POST_EDIT_CMD)."""
     from .tools import fs, post_edit  # locale: i moduli dei tool importano questo modulo
     ckpt = getattr(ctx, "checkpoints", None)
     try:
-        target: Path | None = fs.resolve(root, path)
-    except Exception:  # noqa: BLE001 — path fuori sandbox o malformato: lo dirà il tool stesso
+        target: Path | None = fs.resolve(ctx.cfg.root, path, ctx.cfg.confine_writes)
+    except Exception:  # noqa: BLE001 — path fuori dal perimetro o malformato: lo dirà il tool stesso
         target = None
     op = ckpt.prepare_write(target) if (ckpt is not None and target is not None) else None
     out = write()
@@ -230,18 +231,19 @@ def tracked_write(ctx, root, path: str, write, check: bool = False) -> str:
         return out
     if ckpt is not None:
         ckpt.commit(op)
-    if check and target is not None:
+    if target is not None:
         out += post_edit.run_check(ctx.cfg, target)
     return out
 
 
-def tracked_move(ctx, root, src: str, dst: str, move) -> str:
+def tracked_move(ctx, src: str, dst: str, move) -> str:
     from .tools import fs
     ckpt = getattr(ctx, "checkpoints", None)
     op = None
     if ckpt is not None:
+        root, confine = ctx.cfg.root, ctx.cfg.confine_writes
         try:
-            op = ckpt.prepare_move(fs.resolve(root, src), fs.resolve(root, dst))
+            op = ckpt.prepare_move(fs.resolve(root, src, confine), fs.resolve(root, dst, confine))
         except Exception:  # noqa: BLE001
             op = None
     out = move()

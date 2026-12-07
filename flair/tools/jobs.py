@@ -515,7 +515,7 @@ class BackgroundJobs:
         return stopped
 
 
-# ── Implementazione dei tool (condivisa dai due agenti: cambia solo il cwd) ────
+# ── Implementazione dei tool ──────────────────────────────────────────────────
 
 _NO_JOBS = ("❌ Background jobs are not available in this session "
             "(no registry attached: unattended/read-only mode).")

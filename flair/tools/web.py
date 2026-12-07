@@ -1,4 +1,4 @@
-"""Ricerca web per l'agente generico.
+"""Ricerca web.
 
 Backend, in ordine di preferenza (il primo che restituisce risultati vince):
 1. Tavily — se è impostata TAVILY_API_KEY. API JSON robusta, consigliata.

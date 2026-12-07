@@ -45,6 +45,8 @@ SECTION_HEADERS = {
     "Vision": "Vision",
     "TLS": "TLS",
     "Context": "Context management",
+    "Post-edit": "Post-edit check",
+    "Hooks": "Safety",                 # the hooks are documented inside the Safety section
     "Filesystem": "Filesystem",
     "Web": "Web search",
     "Observability": "Observability",
@@ -155,9 +157,9 @@ CATALOG: tuple[Field, ...] = (
           "other. Needs a server started with at least two slots (--parallel 2, "
           "ideally --kv-unified). Leave empty to let the server choose.", min=0),
     Field("Local", "LOCAL_SLOT_SIDE", "int", None,
-          "llama-server slot for SIDE requests — the explore sub-agent, the router, "
-          "the fallback summary — whose prompt differs from the conversation. Must "
-          "differ from LOCAL_SLOT_MAIN to have any effect.", min=0),
+          "llama-server slot for SIDE requests — the explore sub-agent, the fallback "
+          "summary — whose prompt differs from the conversation. Must differ from "
+          "LOCAL_SLOT_MAIN to have any effect.", min=0),
     Field("Generation", "FLAIR_MAX_TOKENS", "int", "8000",
           "Max output tokens per request. Raise it if max-effort reasoning chains "
           "get truncated (32000 is a safe working value for hard tasks).", min=1),
@@ -197,12 +199,12 @@ CATALOG: tuple[Field, ...] = (
           "when to consolidate what it found instead of discovering it after the "
           "compaction. Append-only by design: it never rewrites what was already "
           "sent, so the prefix cache is untouched. false = counters only on screen."),
-    Field("Coding", "FLAIR_POST_EDIT_CMD", "str", None,
-          "Command run on every file the coding agent edits, e.g. "
+    Field("Post-edit", "FLAIR_POST_EDIT_CMD", "str", None,
+          "Command run on every file the agent edits, e.g. "
           "`ruff check {path}` or `python -m py_compile {path}` ({path} is the "
           "edited file; without it the path is appended). Its output reaches the "
           "model ONLY if the command fails, so a clean file costs no tokens."),
-    Field("Coding", "FLAIR_POST_EDIT_GLOB", "str", "*",
+    Field("Post-edit", "FLAIR_POST_EDIT_GLOB", "str", "*",
           "Which edited files the check runs on: one or more patterns separated by "
           "commas, e.g. `*.py,*.pyi`."),
     Field("Context", "FLAIR_CTX_CALIBRATION", "bool", "true",
@@ -250,8 +252,23 @@ CATALOG: tuple[Field, ...] = (
 
     # ── Filesystem / tools ───────────────────────────────────────────────────
     Field("Filesystem", "FLAIR_ROOT", "path", ".",
-          "Working root the agent is sandboxed to. Relative paths are resolved "
-          "against the .env location.", pick="dir"),
+          "Working directory: where the agent starts, where relative paths resolve "
+          "and where commands run. Relative paths are resolved against the .env "
+          "location.", pick="dir"),
+    Field("Filesystem", "FLAIR_CONFINE_WRITES", "bool", "true",
+          "true = the editing tools (write_file, edit_file, multi_edit, move_path) "
+          "change files only inside the working directory. false = anywhere. Reading "
+          "works anywhere either way. A guard rail against slips, not a security "
+          "boundary: shell commands are not confined."),
+    Field("Filesystem", "FLAIR_CONFINE_READS", "bool", "false",
+          "true = the file tools (read_file, list_directory, glob, grep, repo_map, "
+          "view_image, search_files, open_path) also READ only inside the working "
+          "directory. For unattended runs where the agent must not look around the "
+          "machine. Same caveat: shell commands are not confined."),
+    Field("Filesystem", "FLAIR_DESKTOP_TOOLS", "bool", "true",
+          "Desktop tools: open_url, open_path, open_application, search_files, "
+          "clipboard_get/set. false = they do not exist at all (a shorter tool "
+          "list, e.g. on a server without a desktop)."),
     Field("Filesystem", "FLAIR_READ_MAX", "int", "12000",
           "Max characters returned by the read_file tool.", min=1),
     Field("Filesystem", "FLAIR_GREP_MAX", "int", "6000",
@@ -297,12 +314,13 @@ CATALOG: tuple[Field, ...] = (
           "preview). true = no confirmation."),
     Field("Safety", "FLAIR_READ_ONLY", "bool", "false",
           "Unattended execution: disables destructive tools entirely (writes/"
-          "edits/commands) in both agents. Ideal for read-only scheduled jobs."),
+          "edits/commands). Ideal for read-only scheduled jobs."),
     Field("Safety", "FLAIR_ALLOW", "str", None,
           "Tool calls permitted without asking, separated by ';'. A rule is a tool name, "
           "or tool(pattern) where * is a wildcard matched against the command or the path: "
-          "run_command(git status*); edit_file(docs/*). A pattern never covers a command "
-          "that chains or redirects (; && | > $( ...): those still ask."),
+          "run_command(git status*); edit_file(docs/*). A path is written relative to the "
+          "working directory when the file is inside it, absolute otherwise. A pattern never "
+          "covers a command that chains or redirects (; && | > $( ...): those still ask."),
     Field("Safety", "FLAIR_DENY", "str", None,
           "Tool calls that are always refused, even with auto-approve. Same syntax as "
           "FLAIR_ALLOW; deny wins over allow. Example: run_command(rm *); web_fetch."),

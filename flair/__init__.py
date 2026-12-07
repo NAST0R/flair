@@ -1,8 +1,8 @@
-"""flair 3.0 — assistente AI agentico (coding + generico) su DeepSeek e OpenAI.
+"""flair 3.0 — assistente AI agentico su DeepSeek, OpenAI o un endpoint locale.
 
-Architettura: un solo motore agentico append-only (cache del prefisso),
-provider intercambiabili, due agenti (coding sandboxato, generico desktop),
-router minimale.
+Architettura: un solo motore agentico append-only (cache del prefisso), provider
+intercambiabili, un solo agente con tutti i tool (più un sub-agente esploratore in
+sola lettura, a contesto isolato).
 """
 
 from .config import Config, load_config

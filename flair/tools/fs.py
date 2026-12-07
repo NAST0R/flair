@@ -1,12 +1,17 @@
 """Helper filesystem condivisi tra i tool.
 
-`resolve(root, raw)` confina i path dentro `root` quando `root` è impostato
-(agente coding → radice del progetto). Con `root=None` (agente generico) il
-path viene solo espanso/risolto, senza confinamento: serve a operare su tutta
-la macchina ("apri quel file sul Desktop", "trova una canzone in Musica").
+`resolve(root, raw, confine)` risolve un percorso rispetto alla cartella di lavoro:
+i relativi partono da lì, gli assoluti e `~` valgono come scritti. Con `confine`
+garantisce che il risultato resti DENTRO la cartella.
 
-Le funzioni `read_file_impl` / `list_dir_impl` sono usate da entrambi gli
-agenti, evitando duplicazione: cambia solo il `root` passato.
+Due limiti, entrambi di configurazione. Le SCRITTURE dei tool sui file restano
+nella cartella di lavoro (`Config.confine_writes`, attivo di default). Le LETTURE
+valgono ovunque sul computer («leggi il documento sul Desktop», un log in
+/var/log) a meno di `Config.confine_reads`, pensato per le esecuzioni non
+presidiate in cui l'agente non deve guardarsi intorno. Sono protezioni dagli
+errori del modello, non un confine di sicurezza — un comando di shell legge e
+scrive dove vuole. I controlli veri sono la conferma, le regole di permesso e la
+sola lettura.
 """
 
 from __future__ import annotations
@@ -41,27 +46,35 @@ class PathOutsideRoot(ToolError):
     pass
 
 
-def resolve(root: Path | None, raw: str) -> Path:
-    """Risolve `raw`. Se `root` è dato, garantisce che resti al suo interno."""
+def resolve(root: Path, raw: str, confine: bool = True, reading: bool = False) -> Path:
+    """Risolve `raw` rispetto a `root`. Con `confine` garantisce che resti al suo
+    interno; `reading` dice soltanto quale dei due limiti nominare nel rifiuto."""
     p = Path(raw).expanduser()
-    if root is None:
-        return p.resolve()
     candidate = (p if p.is_absolute() else root / p).resolve()
-    try:
-        candidate.relative_to(root)
-    except ValueError as exc:
-        raise PathOutsideRoot(f"Path outside the working root ({root}): {raw}") from exc
+    if confine:
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            what, option = (("Reading is", "FLAIR_CONFINE_READS") if reading
+                            else ("File changes are", "FLAIR_CONFINE_WRITES"))
+            raise PathOutsideRoot(
+                f"Path outside the working directory ({root}): {raw}. {what} confined "
+                f"to it; the user can lift this with {option}=false."
+            ) from exc
     return candidate
 
 
-def display(root: Path | None, p: Path) -> str:
-    """Path leggibile: relativo alla radice se possibile, altrimenti assoluto."""
-    if root is not None:
-        try:
-            return str(p.relative_to(root))
-        except ValueError:
-            pass
-    return str(p)
+def resolve_read(cfg, raw: str) -> Path:
+    """Un percorso da LEGGERE: ovunque, a meno che la configurazione confini anche le letture."""
+    return resolve(cfg.root, raw, cfg.confine_reads, reading=True)
+
+
+def display(root: Path, p: Path) -> str:
+    """Path leggibile: relativo alla cartella di lavoro se è al suo interno, altrimenti assoluto."""
+    try:
+        return str(p.relative_to(root))
+    except ValueError:
+        return str(p)
 
 
 def add_line_numbers(text: str, start: int = 1) -> str:
@@ -238,15 +251,15 @@ def apply_edit(text: str, old: str, new: str, replace_all: bool = False) -> tupl
     )
 
 
-def move_path_impl(root: Path | None, src: str, dst: str) -> str:
+def move_path_impl(root: Path, src: str, dst: str, confine: bool = True) -> str:
     """Sposta o rinomina un file o una cartella. Semantica DETERMINISTICA e prudente:
-    entrambi i capi sono confinati alla root (niente sponda per uscire dal perimetro,
-    a differenza di `mv`/`move` via shell); la destinazione NON deve esistere (mai
-    sovrascritture silenziose, mai lo "sposta DENTRO la cartella" implicito di mv);
-    le cartelle intermedie della destinazione vengono create. Cross-platform e
-    robusto anche tra filesystem diversi (shutil.move)."""
-    p_src = resolve(root, src)
-    p_dst = resolve(root, dst)
+    con `confine` entrambi i capi restano nella cartella di lavoro (niente sponda per
+    uscirne); la destinazione NON deve esistere (mai sovrascritture silenziose, mai
+    lo "sposta DENTRO la cartella" implicito di mv); le cartelle intermedie della
+    destinazione vengono create. Cross-platform e robusto anche tra filesystem
+    diversi (shutil.move)."""
+    p_src = resolve(root, src, confine)
+    p_dst = resolve(root, dst, confine)
     if not p_src.exists():
         return f"❌ Source path does not exist: {display(root, p_src)}"
     if p_dst.exists():
@@ -299,8 +312,9 @@ def document_guard(p: Path) -> None:
         )
 
 
-def read_file_impl(root: Path | None, path: str, offset: int, limit: int | None, max_chars: int) -> str:
-    p = resolve(root, path)
+def read_file_impl(root: Path, path: str, offset: int, limit: int | None, max_chars: int,
+                   confine: bool = False) -> str:
+    p = resolve(root, path, confine, reading=True)
     if not p.exists():
         return f"❌ File does not exist: {display(root, p)}"
     if p.is_dir():
@@ -346,8 +360,8 @@ def read_file_impl(root: Path | None, path: str, offset: int, limit: int | None,
     return _trunc(out, max_chars, hint="read a smaller range with offset/limit")
 
 
-def list_dir_impl(root: Path | None, path: str, max_entries: int) -> str:
-    p = resolve(root, path)
+def list_dir_impl(root: Path, path: str, max_entries: int, confine: bool = False) -> str:
+    p = resolve(root, path, confine, reading=True)
     if not p.exists():
         return f"❌ Directory does not exist: {display(root, p)}"
     if not p.is_dir():
@@ -379,12 +393,12 @@ def list_dir_impl(root: Path | None, path: str, max_entries: int) -> str:
     return out
 
 
-def write_file_impl(root: Path | None, path: str, content: str, append: bool = False) -> str:
-    """Crea o sovrascrive un file di testo. Usata da entrambi gli agenti: cambia
-    solo il `root` (coding → confinato; generico → None, tutta la macchina).
-    Con `append=True` aggiunge in coda invece di sovrascrivere: serve a scrivere
-    file grandi in più parti, restando sotto il limite di token per chiamata."""
-    p = resolve(root, path)
+def write_file_impl(root: Path, path: str, content: str, append: bool = False,
+                    confine: bool = True) -> str:
+    """Crea o sovrascrive un file di testo. Con `append=True` aggiunge in coda
+    invece di sovrascrivere: serve a scrivere file grandi in più parti, restando
+    sotto il limite di token per chiamata."""
+    p = resolve(root, path, confine)
     if p.is_dir():
         return f"❌ It is a directory: {display(root, p)}"
     existed = p.exists()
@@ -401,12 +415,11 @@ def write_file_impl(root: Path | None, path: str, content: str, append: bool = F
     return f"✓ {verb} {display(root, p)} ({len(content)} chars)."
 
 
-def edit_file_impl(root: Path | None, path: str, old_string: str, new_string: str,
-                   replace_all: bool = False) -> str:
-    """Sostituzione esatta (match resiliente via apply_edit). Condivisa dai due
-    agenti: cambia solo il `root`. apply_edit solleva ToolError sui match ambigui,
-    gestita a monte come messaggio pulito."""
-    p = resolve(root, path)
+def edit_file_impl(root: Path, path: str, old_string: str, new_string: str,
+                   replace_all: bool = False, confine: bool = True) -> str:
+    """Sostituzione esatta (match resiliente via apply_edit, che solleva ToolError
+    sui match ambigui: gestita a monte come messaggio pulito)."""
+    p = resolve(root, path, confine)
     if not p.exists():
         return f"❌ File does not exist: {display(root, p)} (use write_file to create it)"
     if p.is_dir():

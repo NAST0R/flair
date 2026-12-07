@@ -25,7 +25,6 @@ class EvalTask:
     prompt: str
     setup: Callable[[Path], None]
     check: Callable[[Path, str], bool]
-    agent: str = "coding"
     think: bool = False
 
 

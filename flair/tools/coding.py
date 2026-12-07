@@ -1,9 +1,13 @@
-"""Tool per l'agente di coding — confinati alla radice del progetto (cfg.root).
+"""Tool su file, ricerca e comandi: il nucleo sempre presente dell'agente.
 
 Lettura/scrittura/ricerca dirette: il modello apre i file e li legge, niente
 indirezioni "outline → indovina nome → leggi" (la causa dei loop nel vecchio
 progetto). Gli edit sono per match esatto di stringa: payload minimi, niente
 riscritture di interi file.
+
+I percorsi relativi partono dalla cartella di lavoro (cfg.root). Le SCRITTURE
+restano lì dentro finché `cfg.confine_writes` è attivo; le LETTURE valgono ovunque
+sul computer a meno di `cfg.confine_reads` (v. tools/fs.py).
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import subprocess
 from pathlib import Path
 
 from ..checkpoints import tracked_move, tracked_write
@@ -21,13 +26,13 @@ from . import fs, images, jobs, repomap, shell
 
 @tool(
     "read_file",
-    "Read a project text file with line numbers. Use offset/limit for large files. "
+    "Read a text file with line numbers. Use offset/limit for large files. "
     "Also extracts the text of common documents: DOCX, XLSX, PPTX, ODT and PDF "
     "(best-effort: scanned/CID-encoded PDFs are refused with an explanation).",
     {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "File path, relative to the project root."},
+            "path": {"type": "string", "description": "File path: relative to the working directory, absolute, or ~."},
             "offset": {"type": "integer", "description": "First line (1-based). Default 1."},
             "limit": {"type": "integer", "description": "Maximum number of lines. Omitted = to the end."},
         },
@@ -35,21 +40,23 @@ from . import fs, images, jobs, repomap, shell
     },
 )
 def read_file(ctx: ToolContext, path: str, offset: int = 1, limit: int | None = None) -> str:
-    return fs.read_file_impl(ctx.cfg.root, path, offset, limit, ctx.cfg.read_file_max_chars)
+    return fs.read_file_impl(ctx.cfg.root, path, offset, limit, ctx.cfg.read_file_max_chars,
+                             confine=ctx.cfg.confine_reads)
 
 
 # ── list_directory ───────────────────────────────────────────────────────────
 
 @tool(
     "list_directory",
-    "List files and subfolders of a project directory (one level).",
+    "List files and subfolders of a directory (one level).",
     {
         "type": "object",
-        "properties": {"path": {"type": "string", "description": "Directory relative to the root. Default '.'."}},
+        "properties": {"path": {"type": "string", "description": "Directory: relative to the working directory, absolute, or ~. Default '.' (the working directory)."}},
     },
 )
 def list_directory(ctx: ToolContext, path: str = ".") -> str:
-    return fs.list_dir_impl(ctx.cfg.root, path, ctx.cfg.list_dir_max_entries)
+    return fs.list_dir_impl(ctx.cfg.root, path, ctx.cfg.list_dir_max_entries,
+                            confine=ctx.cfg.confine_reads)
 
 
 # ── glob ─────────────────────────────────────────────────────────────────────
@@ -111,7 +118,8 @@ def _compile_glob(pattern: str) -> re.Pattern:
 
 @tool(
     "glob",
-    "Find files by glob pattern, e.g. '**/*.py' or 'src/**/*.ts'.",
+    ("Find files by glob pattern under a directory you know, e.g. '**/*.py' or "
+     "'src/**/*.ts'."),
     {
         "type": "object",
         "properties": {
@@ -122,7 +130,7 @@ def _compile_glob(pattern: str) -> re.Pattern:
     },
 )
 def glob(ctx: ToolContext, pattern: str, path: str = ".") -> str:
-    base = fs.resolve(ctx.cfg.root, path)
+    base = fs.resolve_read(ctx.cfg, path)
     if not base.exists():
         return f"❌ Path does not exist: {fs.display(ctx.cfg.root, base)}"
     rx = _compile_glob(pattern)
@@ -149,14 +157,14 @@ def glob(ctx: ToolContext, pattern: str, path: str = ".") -> str:
 
 @tool(
     "grep",
-    ("Search a regex in the project's text files. Returns path:line: content. Great for "
+    ("Search a regex in the text files under a directory. Returns path:line: content. Great for "
      "definitions and usages of a symbol. With `context` it also shows N lines around each "
      "match (often saves a follow-up read_file); with `files_only` it lists only the files."),
     {
         "type": "object",
         "properties": {
             "pattern": {"type": "string", "description": "Regular expression."},
-            "path": {"type": "string", "description": "Starting directory. Default '.'."},
+            "path": {"type": "string", "description": "Starting directory, or a single file. Default '.'."},
             "glob_filter": {"type": "string", "description": "Filename filter, e.g. '*.py'. Optional."},
             "ignore_case": {"type": "boolean", "description": "Case-insensitive. Default false."},
             "context": {"type": "integer", "description": "Context lines before/after each match (grep -C style, max 10). Default 0."},
@@ -167,7 +175,7 @@ def glob(ctx: ToolContext, pattern: str, path: str = ".") -> str:
 )
 def grep(ctx: ToolContext, pattern: str, path: str = ".", glob_filter: str = "",
          ignore_case: bool = False, context: int = 0, files_only: bool = False) -> str:
-    base = fs.resolve(ctx.cfg.root, path)
+    base = fs.resolve_read(ctx.cfg, path)
     if not base.exists():
         return f"❌ Path does not exist: {fs.display(ctx.cfg.root, base)}"
     ignore_case = fs.as_bool(ignore_case)   # il modello può inviare "true"/"false" come stringa
@@ -275,15 +283,16 @@ def grep(ctx: ToolContext, pattern: str, path: str = ".", glob_filter: str = "",
     destructive=True,
 )
 def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-    return tracked_write(ctx, ctx.cfg.root, path, check=True, write=lambda: fs.edit_file_impl(
-        ctx.cfg.root, path, old_string, new_string, replace_all))
+    return tracked_write(ctx, path, write=lambda: fs.edit_file_impl(
+        ctx.cfg.root, path, old_string, new_string, replace_all, confine=ctx.cfg.confine_writes))
 
 
 # ── write_file ───────────────────────────────────────────────────────────────
 
 @tool(
     "write_file",
-    ("Create or overwrite a whole project file (intermediate folders are created). For "
+    ("Create or overwrite a whole text file (intermediate folders are created). Use it "
+     "to create a file instead of shell redirection: no quoting or escaping issues. For "
      "targeted changes use edit_file. For very large files, write the first part and "
      "then add the rest with append=true (avoids exceeding the token limit)."),
     {
@@ -298,17 +307,18 @@ def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, rep
     destructive=True,
 )
 def write_file(ctx: ToolContext, path: str, content: str, append: bool = False) -> str:
-    return tracked_write(ctx, ctx.cfg.root, path, check=True,
-                         write=lambda: fs.write_file_impl(ctx.cfg.root, path, content, append))
+    return tracked_write(ctx, path, write=lambda: fs.write_file_impl(
+        ctx.cfg.root, path, content, append, confine=ctx.cfg.confine_writes))
 
 
 # ── run_command ──────────────────────────────────────────────────────────────
 
 @tool(
     "run_command",
-    ("Run a command in the system shell, in the project root (tests, builds, git, "
-     "linters...). Uses cmd on Windows and sh on Unix. Returns stdout+stderr and the exit code."
-     " Runs without input: a command that asks for confirmation or a password fails at once — use non-interactive flags (-y, --yes, sudo -n)."),
+    ("Run a command in the system shell, in the working directory (tests, builds, git, "
+     "linters, system operations...). Uses cmd on Windows and sh on Unix. Returns "
+     "stdout+stderr and the exit code. Runs without input: a command that asks for "
+     "confirmation or a password fails at once — use non-interactive flags (-y, --yes, sudo -n)."),
     {
         "type": "object",
         "properties": {
@@ -323,6 +333,36 @@ def run_command(ctx: ToolContext, command: str, timeout: int = 120) -> str:
     root = Path(ctx.cfg.root)
     return shell.run_command_impl(command, timeout, cwd=str(root), max_chars=ctx.cfg.command_max_chars,
                                   out_dir=root / ".flair" / shell.OUTPUT_DIRNAME, root=root)
+
+
+@tool(
+    "run_powershell",
+    ("Run a PowerShell script, even MULTI-LINE (here-strings, Add-Type, multiple "
+     "statements), in the working directory. flair writes it to a temporary file, runs "
+     "it and ALWAYS deletes it (even on error or timeout). USE THIS for PowerShell "
+     "instead of passing it inline to run_command: it avoids escaping and newline issues."),
+    {
+        "type": "object",
+        "properties": {
+            "script": {"type": "string", "description": "The PowerShell script (plain PowerShell, no shell escaping)."},
+            "timeout": {"type": "integer", "description": "Timeout in seconds. Default 120."},
+        },
+        "required": ["script"],
+    },
+    destructive=True,
+)
+def run_powershell(ctx: ToolContext, script: str, timeout: int = 120) -> str:
+    root = Path(ctx.cfg.root)
+    try:
+        proc = shell.run_powershell_script(script, timeout, cwd=str(root))
+    except subprocess.TimeoutExpired:
+        return f"❌ PowerShell script timed out after {timeout}s."
+    except FileNotFoundError:
+        return "❌ PowerShell not found on this system."
+    except Exception as exc:  # noqa: BLE001
+        return f"❌ Error running the PowerShell script: {exc}"
+    return shell.format_command_output(proc, None, ctx.cfg.command_max_chars, hint="filter the output",
+                                       out_dir=root / ".flair" / shell.OUTPUT_DIRNAME, root=root)
 
 
 @tool(
@@ -353,12 +393,11 @@ def run_command(ctx: ToolContext, command: str, timeout: int = 120) -> str:
     destructive=True,
 )
 def multi_edit(ctx: ToolContext, path: str, edits: list) -> str:
-    return tracked_write(ctx, ctx.cfg.root, path, check=True,
-                         write=lambda: _multi_edit(ctx, path, edits))
+    return tracked_write(ctx, path, write=lambda: _multi_edit(ctx, path, edits))
 
 
 def _multi_edit(ctx: ToolContext, path: str, edits: list) -> str:
-    p = fs.resolve(ctx.cfg.root, path)
+    p = fs.resolve(ctx.cfg.root, path, ctx.cfg.confine_writes)
     if not p.exists():
         return f"❌ File does not exist: {fs.display(ctx.cfg.root, p)} (use write_file to create it)"
     if p.is_dir():
@@ -391,7 +430,7 @@ def _multi_edit(ctx: ToolContext, path: str, edits: list) -> str:
 
 @tool(
     "repo_map",
-    ("Compact map of the project: for each source file, its top-level definitions "
+    ("Compact map of a codebase: for each source file, its top-level definitions "
      "(functions, classes and their signatures). Use it BEFORE exploring in depth, to "
      "orient yourself cheaply instead of many list/grep/read calls. It is an overview: "
      "then read the files you need with read_file. Covers Python (precise, via AST), "
@@ -399,22 +438,22 @@ def _multi_edit(ctx: ToolContext, path: str, edits: list) -> str:
     {
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Subfolder to map (default: the whole project root)."},
+            "path": {"type": "string", "description": "Folder to map (default: the whole working directory)."},
         },
     },
 )
 def repo_map(ctx: ToolContext, path: str = ".") -> str:
-    base = fs.resolve(ctx.cfg.root, path)
+    base = fs.resolve_read(ctx.cfg, path)
     if not base.exists():
         return f"❌ Path does not exist: {fs.display(ctx.cfg.root, base)}"
-    return repomap.build_repo_map(ctx.cfg.root, path, ctx.cfg.repomap_max_chars)
+    return repomap.build_repo_map(ctx.cfg.root, base, ctx.cfg.repomap_max_chars)
 
 
 @tool(
     "move_path",
-    ("Move or rename a file or a folder INSIDE the project root (both endpoints "
-     "confined). The destination must not exist; intermediate folders are created. "
-     "Preferred over mv/move via run_command: cross-platform and with no surprises."),
+    ("Move or rename a file or a folder. The destination must not exist; intermediate "
+     "folders are created. Preferred over mv/move via run_command: cross-platform and "
+     "with no surprises."),
     {
         "type": "object",
         "properties": {
@@ -426,15 +465,15 @@ def repo_map(ctx: ToolContext, path: str = ".") -> str:
     destructive=True,
 )
 def move_path(ctx: ToolContext, src: str, dst: str) -> str:
-    return tracked_move(ctx, ctx.cfg.root, src, dst,
-                        move=lambda: fs.move_path_impl(ctx.cfg.root, src, dst))
+    return tracked_move(ctx, src, dst, move=lambda: fs.move_path_impl(
+        ctx.cfg.root, src, dst, confine=ctx.cfg.confine_writes))
 
 
 @tool(
     "view_image",
-    "Load an image from the project (png/jpg/webp/gif/bmp) so YOU can actually see it: "
-    "it gets attached to the conversation right after this result. Use it for screenshots, "
-    "diagrams, UI mockups, photos of errors. Requires a vision-capable endpoint.",
+    "Load an image file (png/jpg/webp/gif/bmp) so YOU can actually see it: it gets "
+    "attached to the conversation right after this result. Use it for screenshots, "
+    "diagrams, UI mockups, photos. Requires a vision-capable endpoint.",
     {
         "type": "object",
         "properties": {
@@ -445,13 +484,13 @@ def move_path(ctx: ToolContext, src: str, dst: str) -> str:
     stages_media=True,
 )
 def view_image(ctx: ToolContext, path: str) -> str:
-    return images.view_image_impl(ctx, path, root=ctx.cfg.root)
+    return images.view_image_impl(ctx, path)
 
 
 @tool(
     "run_background",
     "Start a long command in the background and return immediately, instead of "
-    "blocking the turn: scans, builds, long test suites. Runs in the project root. "
+    "blocking the turn: scans, builds, long test suites. Runs in the working directory. "
     "You get a job id and read its output later with `job`. Use it when a command "
     "may take more than ~30s; for quick commands use run_command. NOT for "
     "interactive or full-screen programs (top, vim, prompts): they get a pipe "
@@ -494,5 +533,7 @@ def job(ctx: ToolContext, action: str, id: str = "", wait_seconds: int = 0, text
     return jobs.job_impl(ctx, action, id, wait_seconds, text)
 
 
+# `run_powershell` non è nell'elenco: esiste solo dove PowerShell è installato, e lo
+# decide chi costruisce l'agente (v. agents/main.py).
 TOOLS = [read_file, list_directory, glob, grep, repo_map, edit_file, multi_edit, write_file, move_path,
          run_command, view_image, run_background, job]

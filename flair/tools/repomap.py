@@ -7,7 +7,7 @@ legge comunque col `read_file` i file che gli servono.
 
 Proprietà volute:
 - sempre generata FRESCA dai file attuali → mai stale, non può fuorviare;
-- confinata alla radice (usa lo stesso `resolve`/`display` degli altri tool);
+- stesso perimetro degli altri tool di lettura (la cartella la risolve il tool);
 - robusta: non solleva mai; su un file illeggibile o malformato passa oltre;
 - limitata: tetto su file analizzati e dimensione dell'output (token-economica).
 
@@ -26,7 +26,7 @@ import os
 import re
 from pathlib import Path
 
-from .fs import _BINARY_EXT, NOISE_DIRS, _trunc, display, resolve
+from .fs import _BINARY_EXT, NOISE_DIRS, _trunc, display
 
 _MAX_FILES = 800              # tetto di sicurezza sul numero di file analizzati
 _MAX_FILE_BYTES = 1_000_000   # non aprire file enormi (probabili dati/minificati)
@@ -292,9 +292,9 @@ def _iter_files(base: Path):
             yield Path(dirpath) / name
 
 
-def build_repo_map(root: Path | None, rel_path: str, max_chars: int) -> str:
-    """Outline compatto sotto `rel_path` (relativo alla radice). Non solleva mai."""
-    base = resolve(root, rel_path)
+def build_repo_map(root: Path, base: Path, max_chars: int) -> str:
+    """Outline compatto dei sorgenti sotto `base` (già risolto dal tool); i percorsi
+    sono mostrati rispetto a `root`. Non solleva mai."""
     blocks: list[str] = []
     scanned = 0
     capped = False

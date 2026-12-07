@@ -1,10 +1,12 @@
-"""Tool per l'agente generico — automazione desktop cross-platform.
+"""Tool di sistema e di scrivania, cross-platform (Windows, macOS, Linux).
 
-Funzionano su Windows, macOS e Linux. Operano sull'intera macchina (non sono
-confinati a una radice), perché il loro scopo è proprio quello: aprire il
-browser, trovare un file in Musica, leggere un documento sul Desktop, dare info
-di sistema. I tool potenzialmente rischiosi (run_command) restano dietro al
-gate di approvazione.
+Due gruppi:
+- `TOOLS` — informazioni sulla macchina (sistema, data e ora): sempre presenti.
+- `DESKTOP_TOOLS` — ciò che ha senso solo davanti a una scrivania: aprire URL, file
+  e applicazioni, gli appunti, la ricerca nelle cartelle dell'utente. Si spengono
+  tutti insieme con FLAIR_DESKTOP_TOOLS=false (un server non ha un browser da
+  aprire). I tool che AGISCONO sulla macchina (`acts=True`) spariscono comunque in
+  sola lettura.
 """
 
 from __future__ import annotations
@@ -13,14 +15,12 @@ import os
 import platform
 import subprocess
 import sys
-import tempfile
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-from ..checkpoints import tracked_write
 from ..core.tool import ToolContext, tool
-from . import fs, images, jobs, shell
+from . import fs
 
 _OS = platform.system()  # 'Windows' | 'Darwin' | 'Linux'
 
@@ -82,13 +82,13 @@ def open_url(ctx: ToolContext, url: str) -> str:
     "Open a file or folder with the system default application (e.g. a song in the player, a PDF in the reader, a folder in the file manager).",
     {
         "type": "object",
-        "properties": {"path": {"type": "string", "description": "Path of the file or folder (absolute or ~)."}},
+        "properties": {"path": {"type": "string", "description": "Path of the file or folder: relative to the working directory, absolute, or ~."}},
         "required": ["path"],
     },
     acts=True,
 )
 def open_path(ctx: ToolContext, path: str) -> str:
-    p = Path(path).expanduser()
+    p = fs.resolve_read(ctx.cfg, path)
     if not p.exists():
         return f"❌ Path does not exist: {p}"
     try:
@@ -141,9 +141,10 @@ def open_application(ctx: ToolContext, name: str) -> str:
 
 @tool(
     "search_files",
-    ("Search files on the computer by name and optional extension. By default it searches "
-     "the user folders (Music, Downloads, Desktop, Documents, Videos, Pictures). Use "
-     "'locations' to search elsewhere. Great for 'find me a song', 'where is that PDF'."),
+    ("Find a file when you do NOT know where it is: searches by name and optional "
+     "extension in the user folders (Music, Downloads, Desktop, Documents, Videos, "
+     "Pictures), or in 'locations'. Great for 'find me a song', 'where is that PDF'. "
+     "Inside a folder you already know, use glob instead."),
     {
         "type": "object",
         "properties": {
@@ -162,7 +163,11 @@ def search_files(ctx: ToolContext, query: str = "", extensions: list[str] | None
         locations = [locations]
     q = (query or "").lower()
     exts = {e.lower() if e.startswith(".") else "." + e.lower() for e in (extensions or [])}
-    roots = [Path(p).expanduser() for p in locations] if locations else _user_dirs()
+    if locations:
+        roots = [fs.resolve_read(ctx.cfg, p) for p in locations]
+    else:
+        # Con le letture confinate le cartelle dell'utente sono fuori portata.
+        roots = [ctx.cfg.root] if ctx.cfg.confine_reads else _user_dirs()
     roots = [r for r in roots if r.exists()]
     if not roots:
         return "❌ None of the given folders exists."
@@ -198,139 +203,6 @@ def search_files(ctx: ToolContext, query: str = "", extensions: list[str] | None
     if truncated:
         out += "\n...[search stopped at the limit; narrow query/extensions or set 'locations']"
     return out
-
-
-# ── list_directory (whole machine) ───────────────────────────────────────────
-
-@tool(
-    "list_directory",
-    "List the contents of any folder on the computer (one level).",
-    {
-        "type": "object",
-        "properties": {"path": {"type": "string", "description": "Folder: absolute, ~, or relative to the working directory (\".\" is the working directory itself). Default: home."}},
-    },
-)
-def list_directory(ctx: ToolContext, path: str = "~") -> str:
-    return fs.list_dir_impl(None, path, ctx.cfg.list_dir_max_entries)
-
-
-# ── read_file (whole machine) ────────────────────────────────────────────────
-
-@tool(
-    "read_file",
-    "Read any text file on the computer, with line numbers. Also extracts the text "
-    "of common documents: DOCX, XLSX, PPTX, ODT and PDF (best-effort: scanned/"
-    "CID-encoded PDFs are refused with an explanation).",
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "File path: absolute, ~, or relative to the working directory."},
-            "offset": {"type": "integer", "description": "First line (1-based). Default 1."},
-            "limit": {"type": "integer", "description": "Maximum number of lines."},
-        },
-        "required": ["path"],
-    },
-)
-def read_file(ctx: ToolContext, path: str, offset: int = 1, limit: int | None = None) -> str:
-    return fs.read_file_impl(None, path, offset, limit, ctx.cfg.read_file_max_chars)
-
-
-# ── write_file / edit_file (qualsiasi percorso del computer) ──────────────────
-
-@tool(
-    "write_file",
-    ("Create or overwrite any text file on the computer with the given content (missing "
-     "folders are created too). USE THIS to create a file (e.g. a report), not "
-     "run_command: it is direct and reliable, no shell/escaping issues. For very large "
-     "files, write the first part and add the rest with append=true."),
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "File path: absolute, ~, or relative to the working directory."},
-            "content": {"type": "string", "description": "Full file content."},
-            "append": {"type": "boolean", "description": "Append instead of overwriting (to write a large file in parts). Default false."},
-        },
-        "required": ["path", "content"],
-    },
-    destructive=True,
-)
-def write_file(ctx: ToolContext, path: str, content: str, append: bool = False) -> str:
-    return tracked_write(ctx, None, path,
-                         write=lambda: fs.write_file_impl(None, path, content, append))
-
-
-@tool(
-    "edit_file",
-    ("Replace an exact portion of text in any file on the computer (matching resilient "
-     "to whitespace/indentation). For small targeted changes; to create or rewrite a "
-     "whole file use write_file."),
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "File path: absolute, ~, or relative to the working directory."},
-            "old_string": {"type": "string", "description": "Exact text to replace."},
-            "new_string": {"type": "string", "description": "New text."},
-            "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)."},
-        },
-        "required": ["path", "old_string", "new_string"],
-    },
-    destructive=True,
-)
-def edit_file(ctx: ToolContext, path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
-    return tracked_write(ctx, None, path, write=lambda: fs.edit_file_impl(
-        None, path, old_string, new_string, replace_all))
-
-
-# ── run_command ──────────────────────────────────────────────────────────────
-
-@tool(
-    "run_command",
-    ("Run a command in the system shell (cmd on Windows, sh on Unix). For advanced system "
-     "operations. Returns stdout+stderr and the exit code. Runs without input: a command that asks for confirmation or a password fails at once — use non-interactive flags (-y, --yes, sudo -n)."),
-    {
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "description": "Command to run."},
-            "timeout": {"type": "integer", "description": "Timeout in seconds. Default 60."},
-        },
-        "required": ["command"],
-    },
-    destructive=True,
-)
-def run_command(ctx: ToolContext, command: str, timeout: int = 60) -> str:
-    return shell.run_command_impl(command, timeout, cwd=None, max_chars=ctx.cfg.command_max_chars,
-                                  out_dir=_output_dir())
-
-
-# ── run_powershell (script su file temporaneo, pulizia garantita) ─────────────
-
-@tool(
-    "run_powershell",
-    ("Run a PowerShell script, even MULTI-LINE (here-strings, Add-Type, multiple "
-     "statements). flair writes it to a temporary file, runs it and ALWAYS deletes it "
-     "(even on error or timeout). USE THIS for complex PowerShell instead of passing it "
-     "inline to run_command: it avoids escaping and newline issues."),
-    {
-        "type": "object",
-        "properties": {
-            "script": {"type": "string", "description": "The PowerShell script (plain PowerShell, no shell escaping)."},
-            "timeout": {"type": "integer", "description": "Timeout in seconds. Default 60."},
-        },
-        "required": ["script"],
-    },
-    destructive=True,
-)
-def run_powershell(ctx: ToolContext, script: str, timeout: int = 60) -> str:
-    try:
-        proc = shell.run_powershell_script(script, timeout)
-    except subprocess.TimeoutExpired:
-        return f"❌ PowerShell script timed out after {timeout}s."
-    except FileNotFoundError:
-        return "❌ PowerShell not found on this system."
-    except Exception as exc:  # noqa: BLE001
-        return f"❌ Error running the PowerShell script: {exc}"
-    return shell.format_command_output(proc, None, ctx.cfg.command_max_chars, hint="filter the output",
-                                       out_dir=_output_dir())
 
 
 # ── system_info ──────────────────────────────────────────────────────────────
@@ -373,11 +245,6 @@ def get_datetime(ctx: ToolContext) -> str:
 
 
 # ── clipboard ────────────────────────────────────────────────────────────────
-
-def _output_dir() -> Path:
-    """Dove l'agente generico salva gli output completi dei comandi troncati: non ha
-    una radice di progetto, e può leggere ovunque, quindi la cartella temporanea."""
-    return Path(tempfile.gettempdir()) / "flair" / shell.OUTPUT_DIRNAME
 
 
 def _clipboard_get() -> tuple[bool, str]:
@@ -462,72 +329,5 @@ def clipboard_set(ctx: ToolContext, text: str) -> str:
     return "✓ Copied to the clipboard." if ok else f"❌ Could not write to the clipboard: {err}"
 
 
-@tool(
-    "view_image",
-    "Load an image file (png/jpg/webp/gif/bmp) so YOU can actually see it: it gets "
-    "attached to the conversation right after this result. Use it for screenshots, "
-    "photos, diagrams. Requires a vision-capable endpoint.",
-    {
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "Path of the image file (png/jpg/jpeg/webp/gif/bmp)."},
-        },
-        "required": ["path"],
-    },
-    stages_media=True,
-)
-def view_image(ctx: ToolContext, path: str) -> str:
-    return images.view_image_impl(ctx, path, root=None)
-
-
-@tool(
-    "run_background",
-    "Start a long command in the background and return immediately, instead of "
-    "blocking the turn: scans, encodings, backups, long downloads. You get a job "
-    "id and read its output later with `job`. Use it when a command may take more "
-    "than ~30s; for quick commands use run_command. NOT for interactive or "
-    "full-screen programs (top, vim, prompts): they get a pipe instead of a "
-    "terminal and will hang or misbehave.",
-    {
-        "type": "object",
-        "properties": {
-            "command": {"type": "string", "description": "Command to start in the background."},
-            "stdin": {"type": "boolean", "description": "Open an input channel for the command (default false). Only for commands that READ from stdin line by line: with the channel open a program waiting for input keeps waiting, while by default it gets end-of-input immediately and proceeds."},
-        },
-        "required": ["command"],
-    },
-    destructive=True,
-    background=True,
-)
-def run_background(ctx: ToolContext, command: str, stdin: bool = False) -> str:
-    return jobs.run_background_impl(ctx, command, cwd=None, stdin=stdin)
-
-
-@tool(
-    "job",
-    "Inspect the background jobs you started. action=\"check\" returns ONLY the output "
-    "produced since your last check (add wait_seconds to block briefly instead of "
-    "polling in a loop), action=\"list\" shows every job with its status, "
-    "action=\"stop\" terminates one (the whole process tree). Jobs live only for "
-    "this session.",
-    {
-        "type": "object",
-        "properties": {
-            "action": {"type": "string", "description": "check (read new output) | list (all jobs) | stop (terminate one) | write (send a line to the command's input) | close_stdin (signal end-of-input)."},
-            "id": {"type": "string", "description": "Job id, e.g. 'j1'. Required for check and stop."},
-            "wait_seconds": {"type": "integer", "description": "On check: block up to N seconds waiting for new output or for the command to finish. Default 0 (return immediately)."},
-            "text": {"type": "string", "description": "On write: the line to send to the command's input (a newline is added if missing)."},
-        },
-        "required": ["action"],
-    },
-    background=True,
-)
-def job(ctx: ToolContext, action: str, id: str = "", wait_seconds: int = 0, text: str = "") -> str:
-    return jobs.job_impl(ctx, action, id, wait_seconds, text)
-
-
-TOOLS = [
-    open_url, open_path, open_application, search_files, list_directory,
-    read_file, write_file, edit_file, run_command, run_powershell, system_info,
-    get_datetime, clipboard_get, clipboard_set, view_image, run_background, job,
-]
+TOOLS = [system_info, get_datetime]
+DESKTOP_TOOLS = [open_url, open_path, open_application, search_files, clipboard_get, clipboard_set]

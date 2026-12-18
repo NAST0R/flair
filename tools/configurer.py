@@ -112,17 +112,30 @@ CATALOG: tuple[Field, ...] = (
           "OpenAI API key. Required when FLAIR_PROVIDER=openai."),
     Field("OpenAI", "OPENAI_BASE_URL", "str", None,
           "Optional: proxy / Azure-compatible endpoint."),
-    Field("OpenAI", "OPENAI_MODEL", "str", "gpt-4.1-mini",
-          "Fast model for the tool loop (~$0.40/$1.60 per 1M)."),
-    Field("OpenAI", "OPENAI_THINK_MODEL", "str", "gpt-5-mini",
-          "Thinking model for --think (~$0.25/$2.00 per 1M). Stay on gpt-5 / "
-          "gpt-5-mini / gpt-5.1 or o3: gpt-5.4+ supports reasoning+tools only on "
-          "the Responses API, not the Chat Completions API used here."),
+    Field("OpenAI", "OPENAI_API", "choice", "auto",
+          "Which API to speak. auto = the Responses API on api.openai.com (the only "
+          "one where current models take tool calls together with reasoning), Chat "
+          "Completions behind any other OPENAI_BASE_URL.",
+          choices=("auto", "responses", "chat")),
+    Field("OpenAI", "OPENAI_MODEL", "str", "gpt-6-luna",
+          "Fast model for the tool loop ($0.10 / $0.50 per 1M)."),
+    Field("OpenAI", "OPENAI_THINK_MODEL", "str", "gpt-6.1-terra",
+          "Thinking model for --think ($1.00 / $5.00 per 1M)."),
     Field("OpenAI", "OPENAI_TEMPERATURE", "float", "0.0",
-          "Sampling temperature for OpenAI requests.", min=0.0),
+          "Sampling temperature. Sent only to models that do not reason (gpt-4.x): "
+          "the others reject it.", min=0.0),
     Field("OpenAI", "OPENAI_REASONING_EFFORT", "choice", None,
-          "Override reasoning_effort (with --think it is set to 'medium' "
-          "automatically; valid values are model-dependent).", choices=("none", "minimal", "low", "medium", "high", "xhigh")),
+          "Reasoning depth of the --think steps ('medium' when unset; which values "
+          "a model accepts depends on the model).",
+          choices=("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+    Field("OpenAI", "OPENAI_FAST_REASONING_EFFORT", "choice", None,
+          "Reasoning depth of the regular loop. Unset = the model's own default. On "
+          "Chat Completions GPT-5.4 and later take tool calls only with 'none'.",
+          choices=("none", "minimal", "low", "medium", "high", "xhigh", "max")),
+    Field("OpenAI", "OPENAI_REASONING_SUMMARY", "choice", None,
+          "Show a summary of the model's reasoning (Responses API). Off when unset: "
+          "OpenAI may ask for organization verification before allowing it.",
+          choices=("auto", "concise", "detailed")),
     Field("OpenAI", "OPENAI_VISION", "bool", "false",
           "Enable ONLY if the endpoint accepts images. Enables the view_image tool."),
 

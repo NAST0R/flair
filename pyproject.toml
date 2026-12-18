@@ -7,8 +7,10 @@ dependencies = [
     # Both SDK generations are supported: openai moved from httpx to httpx2 in 3.0,
     # and flair now picks the HTTP library the installed SDK actually uses (see
     # llm/base.py `_sdk_http_module`) and treats the raw TransportError of BOTH as
-    # transient. The full suite is verified green on 2.x and on 3.x.
-    "openai>=1.40.0,<4",
+    # transient. The floor is the oldest SDK whose Responses API types match what
+    # flair sends and reads (llm/responses.py). The full suite is verified green on
+    # 1.90, on the last 1.x, on 2.x and on 3.x.
+    "openai>=1.90.0,<4",
     # Used DIRECTLY (explicit client for a custom CA bundle on self-signed endpoints,
     # transient network error classification), so it is declared here rather than
     # inherited from openai: up to 2.x it arrived transitively, with 3.x it did not.

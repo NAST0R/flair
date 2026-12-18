@@ -65,6 +65,20 @@ def deepseek_first_party(base_url: str | None) -> bool:
     return host in _FIRST_PARTY_HOSTS
 
 
+def openai_uses_responses(base_url: str | None) -> bool:
+    """True se le richieste a OpenAI vanno sulla Responses API. Sull'API ufficiale è
+    l'unica che dà ai modelli attuali le tool call insieme al ragionamento (da
+    GPT-5.4 la Chat Completions non le combina più, e alcuni GPT-6 lì non accettano
+    tool affatto). Un altro host dietro OPENAI_BASE_URL — proxy, Azure, un servizio
+    compatibile — in genere parla solo Chat Completions: come per DeepSeek si deduce
+    dall'HOST, con override esplicito OPENAI_API=responses|chat (default: auto)."""
+    override = os.getenv("OPENAI_API", "auto").strip().lower()
+    if override in ("responses", "chat"):
+        return override == "responses"
+    host = (urlparse(base_url or "").hostname or "").lower()
+    return host in ("", "api.openai.com")
+
+
 def _model_key(model: str) -> str:
     """Chiave di listino dal nome modello: gli slug dei reseller portano prefisso
     vendor e maiuscole ('deepseek-ai/DeepSeek-V4-Flash-0731') — si normalizza
@@ -96,23 +110,35 @@ MODEL_PRICING: dict[str, tuple[float, float, float]] = {
     "deepseek-chat": (0.003, 0.15, 0.6),
     "deepseek-reasoner": (0.003, 0.15, 0.6),
     "deepseek-v4": (0.003, 0.15, 0.6),
-    # OpenAI (approssimati, USD/1M; verificati 2026-07, sovrascrivibili via env)
-    "gpt-4.1-nano": (0.025, 0.10, 0.40),
+    # OpenAI (USD/1M: input in cache, input, output), fascia Standard, contesto
+    # fino a 272K token (oltre, input ×2 e output ×1,5: non modellato).
+    # Fonte: developers.openai.com/api/docs/pricing (verificati 2026-12-14).
+    # Da GPT-5.6 la SCRITTURA in cache costa 1,25× l'input: v. llm/base.py.
+    # Solo modelli a listino oggi: gpt-5 / gpt-5-mini / gpt-5-nano e la serie o
+    # sono stati spenti; gpt-4.1 e gpt-4o lo saranno il 2027-01-14.
+    "gpt-6.3-astra": (0.40, 8.00, 40.0),
+    "gpt-6.2-astra": (0.40, 8.00, 40.0),
+    "gpt-6-astra": (1.00, 10.0, 50.0),
+    "gpt-6.2-sol": (0.10, 2.00, 10.0),
+    "gpt-6.1-sol": (0.10, 2.00, 10.0),
+    "gpt-6-sol": (0.20, 2.00, 10.0),
+    "gpt-6.1-terra": (0.05, 1.00, 5.00),
+    "gpt-6-luna": (0.01, 0.10, 0.50),
+    "gpt-5.6-sol": (0.50, 5.00, 30.0),
+    "gpt-5.6-terra": (0.20, 2.00, 12.0),
+    "gpt-5.6-luna": (0.02, 0.20, 1.20),
+    "gpt-5.5-pro": (30.0, 30.0, 180.0),   # nessuno sconto cache sul tier Pro
+    "gpt-5.5": (0.50, 5.00, 30.0),
+    "gpt-5.4-pro": (30.0, 30.0, 180.0),
+    "gpt-5.4-nano": (0.02, 0.20, 1.25),
+    "gpt-5.4-mini": (0.075, 0.75, 4.50),
+    "gpt-5.4": (0.25, 2.50, 15.0),
+    "gpt-5.2": (0.175, 1.75, 14.0),
+    "gpt-5.1": (0.125, 1.25, 10.0),
     "gpt-4.1-mini": (0.10, 0.40, 1.60),
     "gpt-4.1": (0.50, 2.00, 8.00),
     "gpt-4o-mini": (0.075, 0.15, 0.60),
     "gpt-4o": (1.25, 2.50, 10.0),
-    "gpt-5-nano": (0.005, 0.05, 0.40),
-    "gpt-5-mini": (0.025, 0.25, 2.00),
-    "gpt-5.4-nano": (0.02, 0.20, 1.25),
-    "gpt-5.4-mini": (0.075, 0.75, 4.50),
-    "gpt-5.4": (0.25, 2.50, 15.0),
-    "gpt-5.5-pro": (30.0, 30.0, 180.0),   # nessuno sconto cache sul tier Pro
-    "gpt-5.5": (0.50, 5.00, 30.0),
-    "gpt-5": (0.125, 1.25, 10.0),
-    "o4-mini": (0.275, 1.10, 4.40),
-    "o3-mini": (0.55, 1.10, 4.40),
-    "o3": (0.50, 2.00, 8.00),
 }
 # Varianti PEAK (esattamente 2x l'off-peak, dal listino ufficiale). Solo i
 # listini a fasce hanno una voce qui; chi manca resta piatto in ogni ora.
@@ -129,7 +155,7 @@ MODEL_PRICING_PEAK: dict[str, tuple[float, float, float]] = {
 }
 _PROVIDER_FALLBACK = {
     "deepseek": (0.003, 0.15, 0.6),       # off-peak flash
-    "openai": (0.075, 0.15, 0.60),
+    "openai": (0.01, 0.10, 0.50),         # gpt-6-luna
     "local": (0.0, 0.0, 0.0),   # inference locale: il costo vero è la bolletta
 }
 _PROVIDER_FALLBACK_PEAK = {
@@ -223,10 +249,13 @@ class ProviderConfig:
     think_model: str      # modello "thinking" usato quando serve ragionare
     base_url: str | None = None
     temperature: float = 0.0
-    reasoning_effort: str | None = None  # profondità per --think (deepseek: high|max; openai: low|medium|high)
-    # Opt-in: profondità del ragionamento di DEFAULT del modello veloce (il flash
-    # V4 pensa già a 'high' lato server anche senza parametri). None = intatto.
+    reasoning_effort: str | None = None  # profondità per --think (deepseek: high|max; openai: low…max)
+    # Opt-in: profondità del ragionamento del modello VELOCE, nel loop normale.
+    # None = nessun parametro, vale il default del modello lato server.
     fast_reasoning_effort: str | None = None
+    # OpenAI, Responses API: riassunto del ragionamento da mostrare (auto|concise|
+    # detailed). None = non richiesto: il ragionamento resta opaco.
+    reasoning_summary: str | None = None
     # L'endpoint accetta immagini (content multipart OpenAI-style)? Esplicito
     # per-slot, MAI dedotto: solo chi gestisce l'endpoint sa se il server ha
     # l'encoder visivo caricato (es. llama-server con --mmproj). Default: no.
@@ -482,10 +511,12 @@ def load_config() -> Config:
     openai = ProviderConfig(
         api_key=os.getenv("OPENAI_API_KEY", ""),
         base_url=os.getenv("OPENAI_BASE_URL") or None,
-        model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
-        think_model=os.getenv("OPENAI_THINK_MODEL", "gpt-5-mini"),
+        model=os.getenv("OPENAI_MODEL", "gpt-6-luna"),
+        think_model=os.getenv("OPENAI_THINK_MODEL", "gpt-6.1-terra"),
         temperature=_float("OPENAI_TEMPERATURE", 0.0),
         reasoning_effort=os.getenv("OPENAI_REASONING_EFFORT") or None,
+        fast_reasoning_effort=os.getenv("OPENAI_FAST_REASONING_EFFORT") or None,
+        reasoning_summary=os.getenv("OPENAI_REASONING_SUMMARY") or None,
         vision=_bool("OPENAI_VISION", False),
     )
 

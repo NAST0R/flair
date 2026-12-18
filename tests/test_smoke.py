@@ -85,6 +85,28 @@ class _Recorder:
         return b
 
 
+def _openai_chat(cfg) -> OpenAIProvider:
+    """Il provider OpenAI sul trasporto Chat Completions: quello che usa dietro un
+    host che non è l'API ufficiale (OPENAI_BASE_URL), o con OPENAI_API=chat."""
+    provider = OpenAIProvider(cfg)
+    provider.uses_responses = False
+    return provider
+
+
+def _openai_chat_cfg_ok(cfg) -> bool:
+    """Con OPENAI_API=chat il provider si costruisce anche su un SDK senza Responses API."""
+    import os
+    saved = os.environ.get("OPENAI_API")
+    os.environ["OPENAI_API"] = "chat"
+    try:
+        return OpenAIProvider(cfg).uses_responses is False
+    finally:
+        if saved is None:
+            del os.environ["OPENAI_API"]
+        else:
+            os.environ["OPENAI_API"] = saved
+
+
 def _wire(provider, behavior=None) -> _Recorder:
     rec = _Recorder(behavior)
     provider._client = SimpleNamespace(chat=SimpleNamespace(completions=rec))
@@ -191,12 +213,12 @@ def test_reasoning_detection():
     check("openai: o3 è reasoning", oa.is_reasoning_model("o3"))
     check("openai: o4-mini è reasoning", oa.is_reasoning_model("o4-mini"))
     check("openai: gpt-5-mini è reasoning", oa.is_reasoning_model("gpt-5-mini"))
+    check("openai: i modelli di oggi (gpt-5.4, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol) sono reasoning",
+          all(oa.is_reasoning_model(m) for m in ("gpt-5.4-mini", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol")))
     check("openai: gpt-5.1 è reasoning", oa.is_reasoning_model("gpt-5.1"))
     check("openai: gpt-4.1-mini NON è reasoning", not oa.is_reasoning_model("gpt-4.1-mini"))
     check("openai: gpt-4o NON è reasoning", not oa.is_reasoning_model("gpt-4o"))
     check("openai: token param", oa.token_param == "max_completion_tokens")
-    check("openai: supporta reasoning_effort", oa.supports_reasoning_effort)
-    check("deepseek: NON supporta reasoning_effort", not ds.supports_reasoning_effort)
 
 
 
@@ -710,6 +732,400 @@ def test_single_agent():
             shutil.rmtree(folder, ignore_errors=True)
 
 
+# ── 6c. OpenAI sulla Responses API ────────────────────────────────────────────
+
+def test_openai_responses():
+    """Sull'API ufficiale OpenAI flair parla la Responses API, senza stato. Il motivo
+    è nei fatti: da GPT-5.4 la Chat Completions non combina più tool e ragionamento,
+    e alcuni GPT-6 lì non accettano tool affatto — per un agente vuol dire non
+    funzionare. Qui si fissa ciò che deve restare vero cambiando trasporto:
+      - la cronologia resta quella di sempre; la traduzione avviene a request-time;
+      - gli item prodotti dal modello (ragionamento cifrato, fase) tornano indietro
+        IDENTICI, così il modello non perde il filo fra una tool call e l'altra;
+      - la richiesta N+1 estende la N anche sul filo (cache del prefisso);
+      - gli altri provider non vedono mai quei campi.
+    Le risposte finte sono costruite coi TIPI dell'SDK: una forma sbagliata non
+    supera la validazione, invece di passare inosservata."""
+    import json as _json
+    import os as _os
+
+    import httpx
+    from openai import APIConnectionError
+    from openai.types.responses import Response, ResponseStreamEvent
+    from pydantic import TypeAdapter
+
+    from flair.config import openai_uses_responses, resolve_pricing
+    from flair.llm.base import ITEMS_KEY, _usage_cost
+    from flair.llm.deepseek import DeepSeekProvider
+    from flair.llm.local import LocalProvider
+
+    event_of = TypeAdapter(ResponseStreamEvent).validate_python
+
+    def response(output: list[dict], usage: dict | None = None, status: str = "completed",
+                 incomplete: dict | None = None) -> Response:
+        return Response.model_validate({
+            "id": "resp_1", "object": "response", "created_at": 0, "model": "gpt-6-luna",
+            "output": output, "parallel_tool_calls": True, "tool_choice": "auto", "tools": [],
+            "status": status, "incomplete_details": incomplete,
+            "usage": usage or {"input_tokens": 100, "output_tokens": 10, "total_tokens": 110,
+                               "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                               "output_tokens_details": {"reasoning_tokens": 0}}})
+
+    class Endpoint:
+        """Finta `client.responses`: registra ogni richiesta e risponde da copione
+        (una Response, una lista di eventi per lo streaming, o un'eccezione)."""
+
+        def __init__(self, script: list) -> None:
+            self.script, self.requests = list(script), []
+
+        def create(self, **kwargs):
+            self.requests.append(kwargs)
+            step = self.script.pop(0)
+            if isinstance(step, BaseException):
+                raise step
+            return iter(step) if isinstance(step, list) else step
+
+    def provider(script: list, **slot) -> tuple[OpenAIProvider, Endpoint]:
+        cfg = cfg_for(Path("."))
+        cfg.provider = "openai"
+        for key, value in slot.items():
+            setattr(cfg.openai, key, value)
+        prov = OpenAIProvider(cfg)
+        end = Endpoint(script)
+        prov._client = SimpleNamespace(responses=end)
+        return prov, end
+
+    # Gli item come li restituisce l'API: ragionamento cifrato, un preambolo con la
+    # sua fase, una tool call.
+    REASONING = {"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "gAAAA-opaco"}
+    PREAMBLE = {"id": "msg_1", "type": "message", "role": "assistant", "status": "completed",
+                "phase": "commentary",
+                "content": [{"type": "output_text", "text": "Leggo il file.", "annotations": []}]}
+    CALL = {"id": "fc_1", "type": "function_call", "call_id": "call_abc", "name": "read_file",
+            "arguments": "{\"path\": \"mod.py\"}", "status": "completed"}
+    ANSWER = {"id": "msg_2", "type": "message", "role": "assistant", "status": "completed",
+              "phase": "final_answer",
+              "content": [{"type": "output_text", "text": "mod.py definisce x.", "annotations": []}]}
+    tools = [{"type": "function", "function": {
+        "name": "read_file", "description": "Read a file.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"},
+                                                        "limit": {"type": "integer"}},
+                       "required": ["path"]}}}]
+
+    # ── 1. Quale API: la decide l'endpoint ───────────────────────────────────
+    saved_api = _os.environ.pop("OPENAI_API", None)
+    try:
+        check("responses: sull'API ufficiale (nessun base_url, o api.openai.com) si usa la Responses API",
+              openai_uses_responses(None) and openai_uses_responses("https://api.openai.com/v1"))
+        check("responses: dietro un altro host resta la Chat Completions",
+              not openai_uses_responses("https://proxy.example.com/v1")
+              and not openai_uses_responses("http://127.0.0.1:8001/v1"))
+        check("responses: l'host si confronta per intero, non per sottostringa",
+              not openai_uses_responses("https://api.openai.com.evil.io/v1"))
+        _os.environ["OPENAI_API"] = "chat"
+        check("responses: OPENAI_API=chat la spegne anche sull'API ufficiale", not openai_uses_responses(None))
+        _os.environ["OPENAI_API"] = "responses"
+        check("responses: OPENAI_API=responses la accende anche dietro un altro host",
+              openai_uses_responses("https://proxy.example.com/v1"))
+    finally:
+        _os.environ.pop("OPENAI_API", None)
+        if saved_api is not None:
+            _os.environ["OPENAI_API"] = saved_api
+    # Chi aggiorna con `git pull` può ritrovarsi un SDK che la Responses API non ce
+    # l'ha: va detto subito e con il rimedio, non con un AttributeError a metà turno.
+    import flair.llm.base as _base
+    real_client = _base.OpenAI
+    _base.OpenAI = lambda **kw: SimpleNamespace(chat=SimpleNamespace())      # type: ignore[assignment,misc]
+    try:
+        old_cfg = cfg_for(Path("."))
+        old_cfg.provider = "openai"
+        try:
+            OpenAIProvider(old_cfg)
+            too_old = "nessun errore"
+        except RuntimeError as exc:
+            too_old = str(exc)
+        check("responses: un SDK troppo vecchio è detto all'avvio, col rimedio",
+              "pip install -e ." in too_old and "OPENAI_API=chat" in too_old, too_old)
+        check("responses: … e sul trasporto Chat Completions quello stesso SDK va bene",
+              _openai_chat_cfg_ok(old_cfg))
+    finally:
+        _base.OpenAI = real_client
+    defaults = load_config().openai
+    check("responses: i default sono modelli a listino oggi, non quelli ritirati",
+          (defaults.model, defaults.think_model) == ("gpt-6-luna", "gpt-6.1-terra"), str(defaults))
+
+    # ── 2. La richiesta ──────────────────────────────────────────────────────
+    history = [
+        {"role": "system", "content": "sei flair"},
+        {"role": "user", "content": "leggi mod.py"},
+        {"role": "assistant", "content": "ok", "reasoning_content": "traccia di un altro provider",
+         "tool_calls": [{"id": "call_x", "type": "function",
+                         "function": {"name": "read_file", "arguments": "{\"path\": \"mod.py\"}"}}]},
+        {"role": "tool", "tool_call_id": "call_x", "content": "1 | x = 1"},
+        {"role": "user", "content": [{"type": "text", "text": "e questa?"},
+                                     {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]},
+    ]
+    frozen = _json.dumps(history)
+    prov, end = provider([response([ANSWER])])
+    prov.complete(history, tools=tools)
+    sent = end.requests[0]
+    check("richiesta: parametri della Responses API, non quelli della Chat Completions",
+          {"model", "input", "max_output_tokens", "store", "tools", "tool_choice"} <= set(sent)
+          and not {"messages", "max_completion_tokens", "max_tokens", "stream_options"} & set(sent), str(sorted(sent)))
+    check("richiesta: senza stato (store: false), col modello veloce e il tetto di output",
+          sent["store"] is False and sent["model"] == "gpt-6-luna" and sent["max_output_tokens"] == 8000)
+    check("richiesta: la cronologia tradotta item per item", sent["input"] == [
+        {"role": "developer", "content": "sei flair"},
+        {"role": "user", "content": "leggi mod.py"},
+        {"role": "assistant", "content": "ok"},
+        {"type": "function_call", "call_id": "call_x", "name": "read_file", "arguments": "{\"path\": \"mod.py\"}"},
+        {"type": "function_call_output", "call_id": "call_x", "output": "1 | x = 1"},
+        {"role": "user", "content": [{"type": "input_text", "text": "e questa?"},
+                                     {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]},
+    ], _json.dumps(sent["input"])[:400])
+    check("richiesta: la cronologia non viene toccata", _json.dumps(history) == frozen)
+    check("richiesta: tool piatti e NON in modalità stretta (gli schemi hanno parametri facoltativi)",
+          sent["tools"] == [{"type": "function", "strict": False, "name": "read_file",
+                             "description": "Read a file.", "parameters": tools[0]["function"]["parameters"]}],
+          str(sent["tools"]))
+    check("richiesta: a un modello che ragiona non si manda temperature; senza opzioni, nessun effort",
+          "temperature" not in sent and "reasoning" not in sent and sent["tool_choice"] == "auto", str(sorted(sent)))
+
+    prov, end = provider([response([ANSWER])] * 4, fast_reasoning_effort="low", reasoning_effort="high",
+                         reasoning_summary="auto")
+    prov.complete(history, tools=tools)
+    prov.complete(history, tools=tools, think=True)
+    prov.complete(history, tools=tools, tool_choice="none", max_tokens=64)
+    fast, think, forced = end.requests
+    check("richiesta: il loop normale usa OPENAI_FAST_REASONING_EFFORT, --think l'altro e l'altro modello",
+          fast["reasoning"] == {"effort": "low", "summary": "auto"} and fast["model"] == "gpt-6-luna"
+          and think["reasoning"] == {"effort": "high", "summary": "auto"} and think["model"] == "gpt-6.1-terra",
+          f"{fast.get('reasoning')} / {think.get('reasoning')}")
+    check("richiesta: tool_choice none tiene i tool nella richiesta (stesso prefisso), max_tokens rispettato",
+          forced.get("tool_choice") == "none" and forced.get("tools") == fast["tools"]
+          and forced["max_output_tokens"] == 64, str(sorted(forced)))
+    prov, end = provider([response([ANSWER])])
+    prov.complete(history, think=True)
+    check("richiesta: --think senza opzioni chiede effort medium",
+          end.requests[0].get("reasoning") == {"effort": "medium"}, str(end.requests[0].get("reasoning")))
+    prov, end = provider([response([ANSWER])], model="gpt-4.1-mini", fast_reasoning_effort="low")
+    with_items = [*history[:2], {"role": "assistant", "content": "Leggo il file.",
+                                 ITEMS_KEY: [REASONING, PREAMBLE]}]
+    prov.complete(with_items)
+    old = end.requests[0]
+    check("richiesta: a un modello che NON ragiona va temperature, non l'effort",
+          old["temperature"] == 0.0 and "reasoning" not in old, str(sorted(old)))
+    check("richiesta: e non gli si rimandano gli item di ragionamento salvati",
+          [it.get("type") for it in old["input"][2:]] == ["message"], str(old["input"][2:]))
+
+    # ── 3. La risposta ───────────────────────────────────────────────────────
+    usage = {"input_tokens": 12000, "output_tokens": 1000, "total_tokens": 13000,
+             "input_tokens_details": {"cached_tokens": 2000, "cache_write_tokens": 4000},
+             "output_tokens_details": {"reasoning_tokens": 300}}
+    prov, end = provider([response([REASONING, PREAMBLE, CALL], usage)])
+    got = prov.complete(history, tools=tools)
+    check("risposta: testo, tool call (id = call_id, argomenti già letti) e motivo di fine",
+          got.content == "Leggo il file." and got.finish_reason == "tool_calls"
+          and [(c.id, c.name, c.arguments) for c in got.tool_calls] == [("call_abc", "read_file", {"path": "mod.py"})],
+          str(got))
+    check("risposta: gli item tornano IDENTICI a come li ha mandati l'API (cifrato e fase compresi)",
+          got.items == [REASONING, PREAMBLE, CALL], _json.dumps(got.items)[:300])
+    u = got.usage
+    check("risposta: usage tradotto, con cache letta e cache scritta",
+          (u.prompt_tokens, u.completion_tokens, u.total_tokens) == (12000, 1000, 13000)
+          and (u.cache_hit_tokens, u.cache_miss_tokens, u.cache_write_tokens, u.reasoning_tokens)
+          == (2000, 10000, 4000, 300), str(u))
+    # gpt-6-luna: 0,01 in cache, 0,10 input, 0,50 output per milione. La scrittura in
+    # cache costa 1,25× l'input AL POSTO dell'input: 2000×0,01 + 6000×0,10 +
+    # 4000×0,125 + 1000×0,50 = 20 + 600 + 500 + 500 = 1620 milionesimi di dollaro.
+    check("risposta: il costo conta la scrittura in cache a 1,25× l'input",
+          abs(u.cost_usd - 0.00162) < 1e-9, repr(u.cost_usd))
+    check("costo: chi non dichiara scritture in cache paga esattamente come prima",
+          _usage_cost(Usage(prompt_tokens=1000, completion_tokens=100, cache_hit_tokens=400,
+                            cache_miss_tokens=600), 1.0, 10.0, 20.0)
+          == (400 * 1.0 + 600 * 10.0 + 100 * 20.0) / 1_000_000)
+    summed = u + u
+    check("usage: la somma porta anche le scritture in cache e il costo",
+          summed.cache_write_tokens == 8000 and abs(summed.cost_usd - 0.00324) < 1e-9)
+
+    summary = {"id": "rs_2", "type": "reasoning", "encrypted_content": "gAAAA-2",
+               "summary": [{"type": "summary_text", "text": "Prima guardo."},
+                           {"type": "summary_text", "text": "Poi rispondo."}]}
+    prov, end = provider([response([summary, ANSWER])])
+    got = prov.complete(history)
+    check("risposta: il riassunto del ragionamento, se c'è, è il ragionamento mostrato",
+          got.reasoning == "Prima guardo.\n\nPoi rispondo." and got.content == "mod.py definisce x."
+          and got.finish_reason == "stop" and not got.tool_calls)
+
+    half = {**CALL, "status": "incomplete", "arguments": "{\"path\": \"mo"}
+    prov, end = provider([response([PREAMBLE, half], status="incomplete",
+                                   incomplete={"reason": "max_output_tokens"})])
+    got = prov.complete(history, tools=tools)
+    check("risposta troncata dal tetto di output: «length», niente tool call a metà, niente item da riproporre",
+          got.finish_reason == "length" and got.tool_calls == [] and got.items is None
+          and got.content == "Leggo il file.", str(got))
+
+    # ── 4. Dentro l'agente: il filo non si perde, il prefisso regge ──────────
+    root = Path(tempfile.mkdtemp(prefix="flair_oa_")).resolve()
+    (root / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    try:
+        cfg = cfg_for(root)
+        cfg.provider = "openai"
+        cfg.stream = False
+        prov = OpenAIProvider(cfg)
+        end = Endpoint([response([REASONING, PREAMBLE, CALL]), response([ANSWER]), response([ANSWER])])
+        prov._client = SimpleNamespace(responses=end)
+        agent = main_agent.build(cfg, prov)
+        result = agent.run("spiega mod.py")
+        first, second = end.requests
+        check("agente: il turno si chiude con la risposta del modello",
+              result.content == "mod.py definisce x." and result.stopped_reason == "done", str(result))
+        check("agente: la seconda richiesta è la prima + gli item del modello TALI E QUALI + l'esito del tool",
+              second["input"][:len(first["input"])] == first["input"]
+              and second["input"][len(first["input"]):len(first["input"]) + 3] == [REASONING, PREAMBLE, CALL]
+              and second["input"][-1]["type"] == "function_call_output"
+              and second["input"][-1]["call_id"] == "call_abc" and "x = 1" in second["input"][-1]["output"]
+              and len(second["input"]) == len(first["input"]) + 4, _json.dumps(second["input"][-4:])[:400])
+        check("agente: stessi tool e stesso modello fra una richiesta e l'altra",
+              second["tools"] == first["tools"] and second["model"] == first["model"] and bool(first["tools"]))
+        stored = agent.convo.messages[1]
+        check("agente: il messaggio in cronologia resta leggibile da tutto il resto (testo e tool_calls)",
+              stored["role"] == "assistant" and stored["content"] == "Leggo il file."
+              and stored["tool_calls"][0]["id"] == "call_abc" and stored[ITEMS_KEY] == [REASONING, PREAMBLE, CALL])
+        check("agente: anche la risposta finale conserva i suoi item (la fase)",
+              agent.convo.messages[-1].get(ITEMS_KEY) == [ANSWER])
+
+        # La sessione salvata li porta con sé: ripresa, la richiesta è la stessa.
+        saved = _json.loads(_json.dumps(agent.convo.dump()))
+        agent.run("e poi?")
+        third = end.requests[2]
+        check("agente: il turno dopo estende ancora (… + risposta finale + nuovo messaggio)",
+              third["input"][:len(second["input"])] == second["input"]
+              and third["input"][len(second["input"]):] == [ANSWER, {"role": "user", "content": "e poi?"}],
+              _json.dumps(third["input"][-2:])[:300])
+        again = OpenAIProvider(cfg)
+        again_end = Endpoint([response([ANSWER])])
+        again._client = SimpleNamespace(responses=again_end)
+        resumed = main_agent.build(cfg, again)
+        resumed.convo.load(saved)
+        resumed.run("e poi?")
+        check("sessione: salvata e ripresa, manda la stessa identica richiesta",
+              again_end.requests[0]["input"] == third["input"])
+
+        # Una risposta troncata NON conserva gli item: il marcatore di troncamento
+        # sta nel testo, e gli item rimandati tali e quali lo scavalcherebbero.
+        cut_prov = OpenAIProvider(cfg)
+        cut_prov._client = SimpleNamespace(responses=Endpoint(
+            [response([ANSWER], status="incomplete", incomplete={"reason": "max_output_tokens"})]))
+        cut_agent = main_agent.build(cfg, cut_prov)
+        cut = cut_agent.run("scrivi molto")
+        check("agente: risposta troncata → marcatore nel testo, nessun item",
+              cut.truncated and "Output cut here" in cut_agent.convo.messages[-1]["content"]
+              and ITEMS_KEY not in cut_agent.convo.messages[-1])
+
+        # Gli altri provider non vedono mai quel campo, e la cronologia resta intatta.
+        convo = agent.convo.messages
+        frozen = _json.dumps(convo)
+        for label, other_cls, name in (("DeepSeek", DeepSeekProvider, "deepseek"), ("locale", LocalProvider, "local"),
+                                       ("OpenAI su Chat Completions", _openai_chat, "openai")):
+            other_cfg = cfg_for(root)
+            other_cfg.provider = name
+            out = other_cls(other_cfg)._build_params(convo, None, think=False, max_tokens=64)["messages"]
+            check(f"altri provider: {label} non riceve gli item della Responses API",
+                  not any(ITEMS_KEY in m for m in out) and out[0] is convo[0]
+                  and out[1]["tool_calls"] == convo[1]["tool_calls"], str([sorted(m) for m in out]))
+        check("altri provider: la cronologia non è stata toccata", _json.dumps(convo) == frozen)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+    # ── 5. Streaming ─────────────────────────────────────────────────────────
+    def events(final: Response | None, *deltas: dict) -> list:
+        seq = [event_of({**d, "sequence_number": i}) for i, d in enumerate(deltas)]
+        if final is not None:
+            kind = "response.completed" if final.status == "completed" else "response.incomplete"
+            seq.append(event_of({"type": kind, "sequence_number": len(seq), "response": final.to_dict(mode="json")}))
+        return seq
+
+    def text_delta(piece: str) -> dict:
+        return {"type": "response.output_text.delta", "item_id": "msg_2", "output_index": 1,
+                "content_index": 0, "delta": piece, "logprobs": []}
+
+    def think_delta(piece: str, index: int = 0) -> dict:
+        return {"type": "response.reasoning_summary_text.delta", "item_id": "rs_2", "output_index": 0,
+                "summary_index": index, "delta": piece}
+
+    def run_stream(script: list):
+        prov, end = provider(script)
+        seen: list[tuple[str, str]] = []
+        try:
+            out = prov.complete(history, tools=tools, stream=True,
+                                on_delta=lambda p: seen.append(("text", p)),
+                                on_reasoning=lambda r: seen.append(("thought", r)),
+                                on_reasoning_delta=lambda p: seen.append(("thinking", p)))
+        except Exception as exc:  # noqa: BLE001 — l'esito È l'eccezione, in questi casi
+            out = exc
+        return out, seen, end
+
+    full = response([summary, ANSWER], usage)
+    out, seen, end = run_stream([events(full, think_delta("Prima "), think_delta("guardo."),
+                                        text_delta("mod.py "), text_delta("definisce x."))])
+    check("stream: la richiesta chiede lo streaming", end.requests[0].get("stream") is True)
+    check("stream: il ragionamento scorre dal vivo e compare intero PRIMA del testo",
+          seen == [("thinking", "Prima "), ("thinking", "guardo."), ("thought", "Prima guardo."),
+                   ("text", "mod.py "), ("text", "definisce x.")], str(seen))
+    check("stream: la risposta finale viene dall'evento conclusivo (testo, usage, item)",
+          not isinstance(out, Exception) and out.content == "mod.py definisce x."
+          and out.usage.prompt_tokens == 12000 and out.usage.cache_write_tokens == 4000
+          and out.items == [summary, ANSWER] and abs(out.usage.cost_usd - 0.00162) < 1e-9, str(out))
+
+    added = {"type": "response.output_item.added", "output_index": 1, "item": CALL}
+    out, seen, _ = run_stream([events(response([summary, CALL]), think_delta("Serve il file."), added)])
+    check("stream: con una tool call senza testo il ragionamento compare comunque prima",
+          seen == [("thinking", "Serve il file."), ("thought", "Serve il file.")]
+          and [c.name for c in out.tool_calls] == ["read_file"], str(seen))
+
+    out, seen, end = run_stream([events(None, think_delta("penso")), response([ANSWER])])
+    check("stream chiuso senza evento finale e senza testo: si ripiega sulla richiesta non in streaming",
+          len(end.requests) == 2 and "stream" not in end.requests[1]
+          and not isinstance(out, Exception) and out.content == "mod.py definisce x.", str(out))
+    out, seen, end = run_stream([events(None, text_delta("metà risp"))])
+    check("stream chiuso senza evento finale ma con testo a video: lo si tiene, non si rigenera",
+          len(end.requests) == 1 and not isinstance(out, Exception) and out.content == "metà risp", str(out))
+
+    failed = response([], status="failed").to_dict(mode="json")
+    failed["error"] = {"code": "server_error", "message": "the model overheated"}
+    out, _, _ = run_stream([[event_of({"type": "response.failed", "sequence_number": 0, "response": failed})]])
+    check("stream: un `response.failed` arriva come errore, col motivo dell'API",
+          isinstance(out, RuntimeError) and "the model overheated" in str(out), repr(out))
+
+    def dropping():
+        yield event_of({**text_delta("inizio"), "sequence_number": 0})
+        raise APIConnectionError(request=httpx.Request("POST", "https://api.openai.com/v1/responses"))
+
+    prov, end = provider([response([ANSWER])])
+    end.create = lambda **kw: (end.requests.append(kw), dropping())[1]      # type: ignore[method-assign]
+    shown: list[str] = []
+    try:
+        prov.complete(history, stream=True, on_delta=shown.append)
+        outcome: object = "nessun errore"
+    except APIConnectionError as exc:
+        outcome = exc
+    check("stream: la rete cade DOPO del testo → errore originale, nessuna seconda richiesta",
+          isinstance(outcome, APIConnectionError) and shown == ["inizio"] and len(end.requests) == 1, repr(outcome))
+
+    # ── 6. Listino ───────────────────────────────────────────────────────────
+    check("listino: i modelli di default hanno il loro prezzo, non quello di ripiego",
+          resolve_pricing("openai", "gpt-6-luna") == (0.01, 0.10, 0.50)
+          and resolve_pricing("openai", "gpt-6.1-terra") == (0.05, 1.00, 5.00))
+    check("listino: famiglie diverse non si confondono per prefisso",
+          resolve_pricing("openai", "gpt-6.2-sol") == (0.10, 2.00, 10.0)
+          and resolve_pricing("openai", "gpt-5.6-terra") == (0.20, 2.00, 12.0)
+          and resolve_pricing("openai", "gpt-5.4-mini") == (0.075, 0.75, 4.50)
+          and resolve_pricing("openai", "gpt-5.4") == (0.25, 2.50, 15.0))
+    check("listino: uno snapshot datato aggancia il suo modello",
+          resolve_pricing("openai", "gpt-6-luna-2026-09-22") == (0.01, 0.10, 0.50))
+
+
 # ── 7. gate di approvazione ───────────────────────────────────────────────────
 
 def test_approval_gate():
@@ -792,14 +1208,16 @@ def test_provider_request_path():
     check("provider ds-legacy: nessun extra_body (modalità nel nome)", "extra_body" not in rec.kwargs, str(rec.kwargs))
     cfg.deepseek.think_model = "deepseek-v4-pro"
 
+    # OpenAI sul trasporto Chat Completions (la Responses API ha il suo test).
     cfg.provider = "openai"
-    oa = OpenAIProvider(cfg)
+    cfg.openai.model, cfg.openai.think_model = "gpt-4.1-mini", "gpt-5.4"
+    oa = _openai_chat(cfg)
     rec = _wire(oa)
     oa.complete(msgs, think=False)  # gpt-4.1-mini (non-reasoning)
     check("provider oai-fast: max_completion_tokens", "max_completion_tokens" in rec.kwargs)
     check("provider oai-fast: ha temperature", "temperature" in rec.kwargs)
     check("provider oai-fast: no max_tokens", "max_tokens" not in rec.kwargs)
-    # think model = gpt-5-mini (reasoning): niente temperature, reasoning_effort auto 'medium'
+    # think model = gpt-5.4 (reasoning): niente temperature, reasoning_effort auto 'medium'
     oa.complete(msgs, think=True)
     check("provider oai-think: no temperature", "temperature" not in rec.kwargs)
     check("provider oai-think: reasoning_effort auto medium", rec.kwargs.get("reasoning_effort") == "medium", str(rec.kwargs))
@@ -811,6 +1229,20 @@ def test_provider_request_path():
     # fast model reasoning (think=False) NON forza reasoning_effort
     oa.complete(msgs, think=False)
     check("provider oai-fast: niente reasoning_effort forzato", "reasoning_effort" not in rec.kwargs)
+    # Le due manopole: quella di --think non tocca il loop normale, che ha la sua.
+    # Serve proprio qui: da GPT-5.4 la Chat Completions accetta i tool solo con
+    # l'effort a `none`, e va potuto chiedere per il modello veloce.
+    cfg.openai.model, cfg.openai.reasoning_effort = "gpt-6-luna", "high"
+    oa.complete(msgs, think=False)
+    check("provider oai-fast: l'effort di --think non vale per il loop normale",
+          "reasoning_effort" not in rec.kwargs and "temperature" not in rec.kwargs, str(rec.kwargs))
+    cfg.openai.fast_reasoning_effort = "none"
+    oa.complete(msgs, think=False)
+    check("provider oai-fast: OPENAI_FAST_REASONING_EFFORT arriva al modello veloce",
+          rec.kwargs.get("reasoning_effort") == "none", str(rec.kwargs))
+    oa.complete(msgs, think=True)
+    check("provider oai-think: e non a --think", rec.kwargs.get("reasoning_effort") == "high")
+    cfg.openai.reasoning_effort = cfg.openai.fast_reasoning_effort = None
 
     # DeepSeek: MAI reasoning_effort (parametro OpenAI), MA sempre temperature.
     cfg.provider = "deepseek"
@@ -1187,7 +1619,7 @@ def test_streaming_reasoning_order():
 
     # caso 3: provider OpenAI, campo `reasoning` (convenzione OpenAI/GPT-OSS) al posto di reasoning_content.
     cfg.provider = "openai"
-    oa = OpenAIProvider(cfg)
+    oa = _openai_chat(cfg)
 
     def ochunk(reasoning=None, content=None, usage=None):
         delta = SimpleNamespace(content=content, reasoning=reasoning, tool_calls=None)  # niente reasoning_content
@@ -2980,7 +3412,6 @@ def test_reasoning_passback():
 
     from flair.core.agent import Agent
     from flair.llm.deepseek import DeepSeekProvider
-    from flair.llm.openai import OpenAIProvider
 
     # ── _assistant_msg: il reasoning viaggia SOLO nei turni con tool call ────
     resp = LLMResponse(reasoning="piano segreto", tool_calls=[tc("read_file", path="a.py")],
@@ -3009,7 +3440,7 @@ def test_reasoning_passback():
         {"role": "assistant", "content": "", "reasoning_content": "trace", "tool_calls": []},
     ]
     cfg.provider = "openai"
-    oai = OpenAIProvider(cfg)
+    oai = _openai_chat(cfg)
     sent = oai._build_params(history, None, think=False, max_tokens=64)["messages"]
     check("passback: OpenAI spoglia il campo a request-time", "reasoning_content" not in sent[1], sent[1])
     check("passback: la cronologia NON viene mutata", history[1]["reasoning_content"] == "trace")
@@ -3970,6 +4401,32 @@ def test_provider_switch_ctx():
 
     current = cli.provider
     check("switch ctx: target sconosciuto rifiutato", cli._switch_provider("boh") is False)
+
+    # Un provider che non si può creare (qui: lo slot locale senza chiave valida per
+    # l'SDK) non deve lasciare la sessione a metà: prima restava la configurazione
+    # dello slot nuovo con il client di quello vecchio.
+    import io as _io
+
+    from rich.console import Console as _Console
+
+    import flair.cli as _cli_mod
+    current_provider, current_name = cli.provider, cli.cfg.provider
+    real_create = _cli_mod.create_provider
+
+    def refusing(cfg_):
+        raise RuntimeError("the SDK is too old for this API")
+    _cli_mod.create_provider = refusing
+    cli.console = _Console(file=_io.StringIO(), width=200)
+    try:
+        cli._dispatch("/provider deepseek")
+    finally:
+        _cli_mod.create_provider = real_create
+    said = cli.console.file.getvalue()
+    check("switch ctx: se il provider nuovo non si crea, lo si dice col motivo",
+          "cannot switch to deepseek: the SDK is too old for this API" in said, said)
+    check("switch ctx: … e si resta per intero su quello di prima",
+          cli.cfg.provider == current_name and cli.provider is current_provider
+          and cli.agent.provider is current_provider and cli.agent.ctx.provider is current_provider)
     check("switch ctx: sul rifiuto nulla cambia",
           cli.provider is current and cli.cfg.provider == "openai"
           and cli.agent.ctx.provider is current)
@@ -6873,7 +7330,6 @@ def test_reasoning_preserved_for_local():
     from openai import BadRequestError as _BadRequest
 
     from flair.llm.local import LocalProvider
-    from flair.llm.openai import OpenAIProvider
 
     thought = "\n  The user wants X.  I should read a.py first.\n"   # spazi e a capo intatti
     history = [
@@ -6926,7 +7382,7 @@ def test_reasoning_preserved_for_local():
     # ── OpenAI resta com'era: la sua API non accetta il campo ────────────────
     oa_cfg = cfg_for(Path("."))
     oa_cfg.provider = "openai"
-    oa = OpenAIProvider(oa_cfg)
+    oa = _openai_chat(oa_cfg)
     oa_rec = _Recorder()
     oa._client = _NS(chat=_NS(completions=oa_rec))
     oa.complete(history)
@@ -8866,6 +9322,7 @@ def main():
     test_agent_code_task()
     test_agent_desktop_task()
     test_single_agent()
+    test_openai_responses()
     test_approval_gate()
     test_compaction()
     test_safe_split()

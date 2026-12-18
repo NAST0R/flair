@@ -34,7 +34,9 @@ flair/
 │   ├── deepseek.py      DeepSeek specifics: first-party protocol on api.deepseek.com
 │   │                    (thinking parameter, reasoning passback, banded pricing),
 │   │                    standard-compat profile on third-party hosts
-│   ├── openai.py        OpenAI specifics (o-series & GPT-5, max_completion_tokens)
+│   ├── openai.py        OpenAI: the Responses API on api.openai.com, Chat Completions
+│   │                    behind any other host; reasoning models detected by name
+│   ├── responses.py     Translation between flair's history and the Responses API
 │   ├── local.py         Local OpenAI-compatible servers (llama.cpp, vLLM, LM Studio)
 │   └── factory.py       create_provider(cfg)
 ├── core/                Engine, independent of the concrete tools
@@ -91,7 +93,7 @@ Where PowerShell is installed (`powershell` on Windows, `pwsh` elsewhere) the ag
 
 **Safety.** Destructive tools (`edit_file`, `multi_edit`, `write_file`, `move_path`, `run_command`, `run_powershell`, `run_background`) ask for confirmation interactively, with a **diff preview**. `--yes` / `FLAIR_AUTO_APPROVE=true` disables it.
 
-**Three providers, one interface.** DeepSeek, OpenAI and any **local OpenAI-compatible server** all speak the same protocol; the differences (token parameter, reasoning models without `temperature`, cache fields, CoT) are isolated in minimal subclasses. The `local` provider is tuned for llama.cpp's `llama-server` and friends: no API key required, honest zero pricing, and `temperature` is **not sent** unless `LOCAL_TEMPERATURE` is set — so the server's own sampling flags (the ones recommended for the model you serve) stay in charge.
+**Three providers, one interface.** DeepSeek, OpenAI and any **local OpenAI-compatible server** sit behind the same `complete()` call; the differences (token parameter, reasoning models without `temperature`, cache fields, CoT, and for OpenAI the API itself) are isolated in minimal subclasses, and the conversation history has one format whichever provider wrote it. The `local` provider is tuned for llama.cpp's `llama-server` and friends: no API key required, honest zero pricing, and `temperature` is **not sent** unless `LOCAL_TEMPERATURE` is set — so the server's own sampling flags (the ones recommended for the model you serve) stay in charge.
 
 ---
 
@@ -126,9 +128,10 @@ DEEPSEEK_THINK_MODEL=deepseek-v4-pro   # reasoner used for --think
 DEEPSEEK_REASONING_EFFORT=max          # thinking depth for --think (ships enabled: measured best)
 
 OPENAI_API_KEY=sk-...
-OPENAI_MODEL=gpt-4.1-mini          # fast, non-reasoning, cheap
-OPENAI_THINK_MODEL=gpt-5-mini      # reasoning for --think (Chat-Completions-compatible)
-# OPENAI_REASONING_EFFORT=medium   # already 'medium' by default with --think
+OPENAI_MODEL=gpt-6-luna            # fast model for the tool loop
+OPENAI_THINK_MODEL=gpt-6.1-terra   # reasoning model for --think
+# OPENAI_REASONING_EFFORT=medium   # depth of the --think steps ('medium' when unset)
+# OPENAI_FAST_REASONING_EFFORT=low # depth of the regular loop (unset: the model's default)
 
 FLAIR_PROVIDER=local               # local inference (llama.cpp llama-server, ...)
 LOCAL_BASE_URL=http://127.0.0.1:8001/v1
@@ -165,7 +168,7 @@ tool output caps, web search, sessions and memory, safety (`FLAIR_AUTO_APPROVE`,
 >
 > **DeepSeek** (primary provider): thinking mode is a *parameter*, not a separate model name — and it is **enabled by default server-side**, so even the fast loop reasons at the server's default depth. The canonical fast model is `deepseek-flash` (served by DeepSeek-V4.1-Flash, and the only one of the two that accepts images); `deepseek-v4-pro` is the reasoner used for `--think`, with `DEEPSEEK_REASONING_EFFORT` (ships as `max`: field-measured to be both the cheapest and the most precise setting) and **no vision**. Flair follows the V4 thinking protocol for tool calls: the reasoning of tool-call turns is passed back to the API in subsequent requests, so the model resumes its chain of thought across steps instead of re-deriving it (providers that don't accept the field get it stripped at request time). Two opt-in deep regimes exist: `FLAIR_THINK_STEPS=all` keeps the reasoner for **every** step of a `--think` turn, and `DEEPSEEK_FAST_REASONING_EFFORT` raises the depth of the fast loop itself. The legacy names — `deepseek-v4-flash`, its vision-exp variant and the `deepseek-chat`/`deepseek-reasoner` aliases — are still accepted, but the models behind them are retired: those requests are served by V4.1-Flash and billed at the Flash price, which is what the built-in price table reflects.
 >
-> **OpenAI**: reasoning models (the `o` series and the **GPT-5** family) are detected by name, so Flair omits `temperature` (which they reject) and sets `reasoning_effort` (default `medium` with `--think`). Prefer `gpt-5`/`gpt-5-mini`/`gpt-5.1` or `o3` as the think model: from **gpt-5.4 onward** reasoning + tools is offered only on the Responses API, not the Chat Completions API used here.
+> **OpenAI**: on `api.openai.com` Flair speaks the **Responses API**, stateless (`store: false`): it is the only one where the current models take tool calls together with reasoning — from GPT-5.4 on, Chat Completions no longer combines the two, and some GPT-6 models accept no tools there at all. The history keeps its usual format and is translated at request time; what the model produced (its reasoning, encrypted and opaque, and the phase of each message) is saved with the message and sent back unchanged, so the model keeps its thread between tool calls and every request still extends the previous one for the prefix cache. Behind any other `OPENAI_BASE_URL` (a proxy, Azure, a compatible service) Flair stays on Chat Completions; `OPENAI_API=responses|chat` forces either. Reasoning models — the `o` series and every GPT from 5 up — are detected by name, so `temperature` (which they reject) is not sent to them. Reasoning depth has two knobs: `OPENAI_REASONING_EFFORT` for the `--think` steps (`medium` when unset) and `OPENAI_FAST_REASONING_EFFORT` for the regular loop (unset: the model's own default). `OPENAI_REASONING_SUMMARY=auto` shows a summary of the reasoning; it is off by default because OpenAI may ask for organization verification before allowing it. From GPT-5.6 on, writing a prompt prefix to the cache is billed at 1.25× the input price: the cost estimate accounts for it, and `--json` reports the tokens as `cache_write_tokens`.
 
 ---
 
@@ -293,7 +296,7 @@ For unattended runs prefer **stateless** invocations (no `--session`): two sched
 
 **Session logging.** With `--log <folder>` (or `FLAIR_LOG_DIR`) every turn is written to `session-<timestamp>.jsonl` (task, response, tools used, usage) and internal events to `flair.log` — useful to analyze where tokens go.
 
-**Two SDK generations, one code path.** The openai SDK moved from `httpx` to `httpx2` in 3.0 — separate exception hierarchies — so flair resolves the HTTP library the *installed* SDK actually uses (for the custom-CA client) and treats the raw `TransportError` of both as transient. The suite is verified green on openai 2.x and 3.x.
+**Two SDK generations, one code path.** The openai SDK moved from `httpx` to `httpx2` in 3.0 — separate exception hierarchies — so flair resolves the HTTP library the *installed* SDK actually uses (for the custom-CA client) and treats the raw `TransportError` of both as transient. The suite is verified green on openai 1.90 (the minimum: the oldest SDK whose Responses API types match), on the last 1.x, on 2.x and on 3.x. After a `git pull` that raises the minimum, run `pip install -e .` again: flair says so at startup if the installed SDK is too old.
 
 **DeepSeek on any host.** The deepseek slot is endpoint-agnostic: point `DEEPSEEK_BASE_URL` at the official API or at any OpenAI-compatible host serving the open weights (OpenRouter, DeepInfra, ...) and flair adapts the dialect automatically — full first-party protocol (reasoning passback, thinking parameter, peak/off-peak billing) on `api.deepseek.com`, standard-compat profile elsewhere (reasoning stripped at request time, no proprietary extras, flat pricing via `FLAIR_PRICE_*`); vendor slugs like `deepseek-ai/DeepSeek-V4-Flash-0731` are recognized for thinking and pricing. Detection is by exact hostname with an explicit override (`FLAIR_DEEPSEEK_FIRST_PARTY=true|false`, default auto), the compat profile is announced at startup (never a silent downgrade), and a one-shot retry drops the reasoning passback if an unknown endpoint rejects it.
 
@@ -393,7 +396,7 @@ from the repeated-call loop detector, since polling a job is its job).
 written in the help, what it does, handler method). Dispatch, `/help` and the README table all
 derive from that single source.
 
-**Add a provider** — subclass `OpenAICompatProvider` (set `token_param` and `reasoning_regex`) and register it in `llm/factory.py`.
+**Add a provider** — subclass `OpenAICompatProvider` (set `token_param` and `reasoning_regex`) and register it in `llm/factory.py`. A provider that does not speak Chat Completions overrides the transport, as `llm/openai.py` does for the Responses API: `_build_params`, `_send`, `_normalize`, `_complete_stream`.
 
 ---
 

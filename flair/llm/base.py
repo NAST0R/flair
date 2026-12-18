@@ -1,9 +1,10 @@
 """Base del layer LLM.
 
-Entrambi i provider (DeepSeek e OpenAI) parlano il protocollo OpenAI Chat
-Completions, quindi la logica vera vive qui in `OpenAICompatProvider`. Le
-sottoclassi configurano solo le differenze (parametro per i token, reasoning
-model, endpoint).
+I provider parlano il protocollo OpenAI Chat Completions, quindi la logica vera
+vive qui in `OpenAICompatProvider`. Le sottoclassi configurano solo le differenze
+(parametro per i token, reasoning model, endpoint). Fa eccezione OpenAI stessa,
+che sulla propria API usa la Responses API: cambia il trasporto (v. openai.py e
+responses.py), non il contratto — `complete()` restituisce la stessa `LLMResponse`.
 
 Principi:
 - I messaggi sono dict in formato OpenAI e NON vengono mai mutati dal provider:
@@ -175,6 +176,9 @@ class Usage:
     # servito ogni chiamata (v. OpenAICompatProvider.complete). 0.0 = nessuna
     # attribuzione (provider di test): estimate_cost ricade sull'aggregato.
     cost_usd: float = 0.0
+    # Token del prompt SCRITTI in cache da questa richiesta (parte dei cache-miss).
+    # Li dichiara solo chi li fattura a parte — OpenAI, da GPT-5.6 in poi.
+    cache_write_tokens: int = 0
 
     def __add__(self, other: Usage) -> Usage:
         return Usage(
@@ -185,6 +189,7 @@ class Usage:
             self.cache_miss_tokens + other.cache_miss_tokens,
             self.reasoning_tokens + other.reasoning_tokens,
             self.cost_usd + other.cost_usd,
+            self.cache_write_tokens + other.cache_write_tokens,
         )
 
 
@@ -199,9 +204,21 @@ def _usage_cost(usage: Usage, price_hit: float, price_miss: float, price_out: fl
     miss = usage.cache_miss_tokens if reported else usage.prompt_tokens
     return (
         usage.cache_hit_tokens / 1_000_000 * price_hit
-        + miss / 1_000_000 * price_miss
+        + (miss + usage.cache_write_tokens * _CACHE_WRITE_PREMIUM) / 1_000_000 * price_miss
         + usage.completion_tokens / 1_000_000 * price_out
     )
+
+
+# Dove la scrittura in cache è fatturata (OpenAI, da GPT-5.6): 1,25 volte il prezzo
+# dell'input ordinario, al posto di quello — non in aggiunta. I token scritti sono
+# già contati fra i cache-miss, quindi qui si somma solo il quarto in più.
+_CACHE_WRITE_PREMIUM = 0.25
+
+# Chiave, nei messaggi dell'assistente, degli ITEM così come li ha restituiti la
+# Responses API (v. responses.py): ragionamento cifrato compreso, vanno rimandati
+# identici. È stato di un solo protocollo: gli altri provider la tolgono a
+# request-time, come `reasoning_content`.
+ITEMS_KEY = "response_items"
 
 
 @dataclass
@@ -211,6 +228,8 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
     finish_reason: str | None = None   # "stop" | "length" | "tool_calls" | ...
+    # Item grezzi della Responses API da conservare nel messaggio (v. ITEMS_KEY).
+    items: list[dict] | None = None
 
     @property
     def has_tool_calls(self) -> bool:
@@ -391,7 +410,6 @@ class OpenAICompatProvider(LLMProvider):
 
     token_param: str = "max_tokens"          # OpenAI usa "max_completion_tokens"
     reasoning_regex: re.Pattern | None = None  # match sul nome → reasoning model
-    supports_reasoning_effort: bool = False    # solo OpenAI accetta reasoning_effort
 
     def __init__(self, cfg) -> None:
         self.cfg = cfg
@@ -454,10 +472,13 @@ class OpenAICompatProvider(LLMProvider):
                       tool_choice: str | None = None) -> dict[str, Any]:
         pc = self.cfg.active
         model = pc.think_model if think else pc.model
-        if not self.keeps_reasoning_history:
+        # Campi che questo endpoint non conosce: tolti su COPIE dei soli messaggi
+        # interessati, mai dalla cronologia.
+        drop = {ITEMS_KEY} if self.keeps_reasoning_history else {ITEMS_KEY, "reasoning_content"}
+        if any(isinstance(m, dict) and not drop.isdisjoint(m) for m in messages):
             messages = [
-                {k: v for k, v in m.items() if k != "reasoning_content"}
-                if isinstance(m, dict) and "reasoning_content" in m else m
+                {k: v for k, v in m.items() if k not in drop}
+                if isinstance(m, dict) and not drop.isdisjoint(m) else m
                 for m in messages
             ]
         params: dict[str, Any] = {"model": model, "messages": messages}
@@ -473,20 +494,9 @@ class OpenAICompatProvider(LLMProvider):
         return params
 
     def _apply_reasoning(self, params: dict, model: str, think: bool) -> None:
-        """Imposta i parametri legati a ragionamento/temperatura. Comportamento di
-        default (OpenAI-style); DeepSeek lo sovrascrive (thinking via parametro)."""
-        pc = self.cfg.active
-        if self.is_reasoning_model(model):
-            # I reasoning model rifiutano `temperature`. `reasoning_effort` si invia
-            # solo dove è supportato (OpenAI); con `--think` si imposta un default
-            # 'medium' se non specificato, perché alcuni modelli (gpt-5.1+) di default
-            # NON ragionano a meno di riceverlo esplicitamente.
-            if self.supports_reasoning_effort:
-                effort = pc.reasoning_effort or ("medium" if think else None)
-                if effort:
-                    params["reasoning_effort"] = effort
-        else:
-            params["temperature"] = pc.temperature
+        """Parametri di ragionamento e temperatura. Ogni provider ha i suoi; qui c'è
+        solo ciò che è standard ovunque."""
+        params["temperature"] = self.cfg.active.temperature
 
     def complete(
         self,
@@ -602,11 +612,15 @@ class OpenAICompatProvider(LLMProvider):
 
     # ── interni ───────────────────────────────────────────────────────────
 
+    def _send(self, params: dict):
+        """La chiamata all'endpoint. Unico punto che sa QUALE API si sta parlando."""
+        return self._client.chat.completions.create(**params)
+
     def _call_with_retry(self, params: dict):
         last: Exception | None = None
         for attempt in range(_MAX_RETRIES):
             try:
-                return self._client.chat.completions.create(**params)
+                return self._send(params)
             except _TRANSIENT as exc:
                 last = exc
                 if attempt < _MAX_RETRIES - 1:
@@ -638,7 +652,7 @@ class OpenAICompatProvider(LLMProvider):
             reasoning_emitted = True
 
         try:
-            stream = self._client.chat.completions.create(**params)
+            stream = self._send(params)
             for chunk in stream:
                 if getattr(chunk, "usage", None):
                     usage_obj = chunk.usage
@@ -725,6 +739,7 @@ class OpenAICompatProvider(LLMProvider):
             cached = getattr(details, "cached_tokens", 0) if details else 0
             usage.cache_hit_tokens = cached or 0
             usage.cache_miss_tokens = (usage.prompt_tokens or 0) - (cached or 0)
+            usage.cache_write_tokens = (getattr(details, "cache_write_tokens", 0) if details else 0) or 0
         cdet = getattr(u, "completion_tokens_details", None)
         if cdet is not None:
             usage.reasoning_tokens = getattr(cdet, "reasoning_tokens", 0) or 0

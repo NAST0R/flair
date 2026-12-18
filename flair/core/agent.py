@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 
 from .. import hooks
 from ..llm import LLMProvider, LLMResponse, ToolCall, Usage, is_context_overflow
-from ..llm.base import side_requests
+from ..llm.base import ITEMS_KEY, side_requests
 from . import prune
 from .tool import Tool, ToolContext, ToolError, Toolset
 
@@ -197,7 +197,7 @@ class AgentResult:
 
 
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "total_tokens",
-                 "cache_hit_tokens", "cache_miss_tokens", "reasoning_tokens")
+                 "cache_hit_tokens", "cache_miss_tokens", "reasoning_tokens", "cache_write_tokens")
 
 
 @dataclass
@@ -406,6 +406,8 @@ class Agent:
                         # generato. Solo se c'è un contenuto: un ragionamento troncato a
                         # metà non è una risposta da riproporre.
                         final["reasoning_content"] = resp.reasoning
+                    if resp.items:
+                        final[ITEMS_KEY] = resp.items
                     self.convo.messages.append(final)
                     return AgentResult(resp.content, turn_usage, step, "done", truncated=truncated)
 
@@ -957,6 +959,8 @@ class Agent:
         # append-only e cache del prefisso restano intatti).
         if resp.tool_calls and resp.reasoning:
             msg["reasoning_content"] = resp.reasoning
+        if resp.items:
+            msg[ITEMS_KEY] = resp.items
         return msg
 
     def _loop_exempt(self, name: str) -> bool:

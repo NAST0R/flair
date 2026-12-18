@@ -62,6 +62,7 @@ class SessionLogger:
                 "total_tokens": usage.total_tokens,
                 "cache_hit_tokens": usage.cache_hit_tokens,
                 "cache_miss_tokens": usage.cache_miss_tokens,
+                "cache_write_tokens": usage.cache_write_tokens,
                 "reasoning_tokens": usage.reasoning_tokens,
             },
             "tools": tool_events,

@@ -146,6 +146,7 @@ def build_result_json(task: str, result, tool_events: list[dict], cost_usd: floa
             "total_tokens": u.total_tokens,
             "cache_hit_tokens": u.cache_hit_tokens,
             "cache_miss_tokens": u.cache_miss_tokens,
+            "cache_write_tokens": u.cache_write_tokens,
             "reasoning_tokens": u.reasoning_tokens,
         },
         "cost_usd": round(cost_usd, 6),
@@ -350,12 +351,21 @@ class CLI:
         riallinea OGNI riferimento che l'agente tiene al provider — incluso
         ctx.provider, usato dai tool che delegano (explore): senza, il percorso
         sequenziale costruiva il sub-agente sul provider VECCHIO (client, chiave
-        e listino di prima). Ritorna False su target sconosciuto (nulla cambia)."""
+        e listino di prima). Ritorna False su target sconosciuto (nulla cambia).
+        Se il provider nuovo non si può creare — chiave mancante, SDK troppo vecchio —
+        l'errore esce e si RESTA su quello di prima: mai la configurazione di uno
+        slot con il client di un altro."""
         if target not in ("deepseek", "openai", "local"):
             return False
+        previous = self.cfg.provider
         self.cfg.provider = target
+        try:
+            provider = create_provider(self.cfg)
+        except Exception:
+            self.cfg.provider = previous
+            raise
         self.cfg.refresh_pricing()
-        self.provider = create_provider(self.cfg)
+        self.provider = provider
         self.agent.provider = self.provider
         self.agent.ctx.provider = self.provider
         self._announce_provider_profile()
@@ -1115,7 +1125,12 @@ class CLI:
     def _cmd_provider(self, arg: str) -> None:
         target = arg.strip().lower()
         if target:
-            if not self._switch_provider(target):
+            try:
+                switched = self._switch_provider(target)
+            except Exception as exc:  # noqa: BLE001 — qualunque sia il motivo, va detto e basta
+                self.console.print(f"[red]cannot switch to {target}: {exc}[/red]\n")
+                return
+            if not switched:
                 self.console.print("[yellow]invalid provider (deepseek|openai|local).[/yellow]\n")
             else:
                 pc = self.cfg.active
@@ -1575,14 +1590,16 @@ def main(argv: list[str] | None = None) -> int:
     headless = json_mode or quiet_mode
 
     console = Console(stderr=headless)  # in headless i messaggi umani vanno su stderr
-    # Costruzione E validazione nello stesso try: load_config() può già rifiutare un
-    # valore (es. FLAIR_THINK_STEPS fuori dominio solleva ValueError) e prima usciva
-    # con un traceback invece del messaggio pulito riservato agli errori di config.
+    # Costruzione, validazione E avvio nello stesso try: load_config() può già
+    # rifiutare un valore (es. FLAIR_THINK_STEPS fuori dominio solleva ValueError), e
+    # il provider può rifiutarsi di partire (SDK troppo vecchio per la sua API).
+    # Entrambi escono col messaggio pulito degli errori di config, non un traceback.
     try:
         cfg = _build_config(args)
         if headless:
             cfg.stream = False          # niente delta su stdout: resta pulito per la macchina
         cfg.validate()
+        cli = CLI(cfg)
     except (RuntimeError, ValueError) as exc:
         if json_mode:
             sys.stdout.write(json.dumps(
@@ -1592,7 +1609,6 @@ def main(argv: list[str] | None = None) -> int:
             console.print(f"[bold red]Invalid configuration:[/bold red] {exc}")
         return 1
 
-    cli = CLI(cfg)
     if json_mode:
         cli.output_mode = "json"
         cli.emit_events = events
